@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import threading
+import unittest
+from datetime import date
+from pathlib import Path
+
+from agent_worklog.database import connect
+from agent_worklog.errors import ConflictError, ValidationError
+from agent_worklog.models import CheckpointInput, PendingResolutionInput, QueryInput, ResolveInput
+from agent_worklog.paths import resolve_paths
+from agent_worklog.repository import SQLiteRepository
+from agent_worklog.service import WorklogService
+
+
+class WorklogServiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.database = self.root / "worklog.sqlite3"
+        self.connection = connect(self.database)
+        self.service = WorklogService(SQLiteRepository(self.connection), device_id="device-test")
+
+    def tearDown(self) -> None:
+        self.connection.close()
+        self.temporary.cleanup()
+
+    def checkpoint(self, raw: dict, *, key: str | None = None, session: str | None = "session-1") -> dict:
+        return self.service.checkpoint(
+            CheckpointInput.model_validate(raw),
+            idempotency_key=key,
+            agent="test-agent",
+            session_id=session,
+        )
+
+    def create_work_item(self, title: str = "Trace timeout", **extra: object) -> dict:
+        raw = {
+            "record_type": "work-item",
+            "title": title,
+            "summary": "Investigate the intermittent timeout",
+            "project_id": "alpha",
+            "payload": {"objective": "Understand and resolve the timeout"},
+        }
+        raw.update(extra)
+        return self.checkpoint(raw)
+
+    def test_create_update_revision_and_correction(self) -> None:
+        created = self.create_work_item()
+        record_id = created["record"]["id"]
+        self.assertEqual("created", created["result"])
+
+        updated = self.checkpoint(
+            {
+                "record_id": record_id,
+                "status": "completed",
+                "payload_patch": {"result": "Retry policy corrected the timeout"},
+                "correction_reason": "Confirmed after replay",
+                "events": [{"type": "verified", "summary": "Replay passed"}],
+            }
+        )
+        self.assertEqual("updated", updated["result"])
+        self.assertEqual("completed", updated["record"]["type_status"])
+        self.assertEqual(1, updated["inserted"]["events"])
+
+        history = self.service.get(record_id, section="history")
+        self.assertEqual(2, len(history["revisions"]))
+        self.assertEqual("Confirmed after replay", history["revisions"][0]["correction_reason"])
+
+    def test_accepted_decision_requires_authority(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "decision_authority"):
+            self.checkpoint(
+                {
+                    "record_type": "decision",
+                    "title": "Choose a store",
+                    "status": "accepted",
+                    "payload": {"decision": "Use SQLite"},
+                }
+            )
+
+        result = self.checkpoint(
+            {
+                "record_type": "decision",
+                "title": "Choose a store",
+                "status": "accepted",
+                "payload": {"decision": "Use SQLite", "decision_authority": "user"},
+            }
+        )
+        self.assertEqual("accepted", result["record"]["type_status"])
+
+    def test_idempotent_retry_returns_original_response(self) -> None:
+        raw = {
+            "record_type": "investigation",
+            "title": "Inspect cache misses",
+            "payload": {"question": "Why are cache misses increasing?"},
+        }
+        first = self.checkpoint(raw, key="checkpoint-123")
+        second = self.checkpoint(raw, key="checkpoint-123")
+        self.assertEqual(first, second)
+        self.assertEqual(1, self.service.doctor()["counts"]["records"])
+
+    def test_fts_query_and_time_bounded_query(self) -> None:
+        self.create_work_item(payload={"objective": "Diagnose aardvark latency"})
+        result = self.service.query(QueryInput(text="aardvark", project_id="alpha"))
+        self.assertEqual(1, result["count"])
+        self.assertEqual("Trace timeout", result["results"][0]["title"])
+
+        no_match = self.service.query(QueryInput(text="unrelated"))
+        self.assertEqual(0, no_match["count"])
+
+    def test_local_calendar_day_query_uses_configured_timezone(self) -> None:
+        self.create_work_item(started_at="2026-06-15T22:30:00Z")
+        matching = self.service.query(QueryInput(local_day=date(2026, 6, 15), basis="started"))
+        adjacent = self.service.query(QueryInput(local_day=date(2026, 6, 16), basis="started"))
+        self.assertEqual(1, matching["count"])
+        self.assertEqual(0, adjacent["count"])
+
+    def test_session_resolution_and_ambiguity(self) -> None:
+        work = self.create_work_item()
+        decision = self.checkpoint(
+            {
+                "record_type": "decision",
+                "title": "Select retry policy",
+                "payload": {"decision": "Use bounded exponential backoff"},
+            }
+        )
+
+        ambiguous = self.service.resolve(ResolveInput(session_id="session-1"))
+        self.assertEqual("needs_input", ambiguous["result"])
+        self.assertEqual(2, len(ambiguous["candidates"]))
+
+        resolved = self.service.resolve(ResolveInput(session_id="session-1", record_type="work-item"))
+        self.assertEqual("resume", resolved["result"])
+        self.assertEqual(work["record"]["id"], resolved["record"]["id"])
+        self.assertNotEqual(decision["record"]["id"], resolved["record"]["id"])
+
+        with self.assertRaises(ConflictError):
+            self.checkpoint({"events": [{"type": "note", "summary": "Ambiguous"}]})
+
+    def test_pending_capture_can_resolve_or_discard(self) -> None:
+        pending = self.checkpoint(
+            {
+                "record_type": "work-item",
+                "payload": {"objective": "Capture unassigned work"},
+                "pending": True,
+                "pending_reason": "Two plausible work items",
+                "candidates": ["WORK-ONE", "WORK-TWO"],
+            }
+        )
+        pending_id = pending["pending_id"]
+        self.assertEqual(1, self.service.list_pending()["count"])
+
+        resolved = self.service.resolve_pending(
+            pending_id,
+            PendingResolutionInput(record_type="work-item", title="Recovered work"),
+            agent="test-agent",
+        )
+        self.assertEqual("resolved", resolved["result"])
+        self.assertEqual(0, self.service.list_pending()["count"])
+
+        other = self.checkpoint(
+            {
+                "record_type": "investigation",
+                "payload": {"question": "Keep this?"},
+                "pending": True,
+                "pending_reason": "No clear owner",
+            }
+        )
+        self.assertEqual("discarded", self.service.discard_pending(other["pending_id"])["result"])
+
+    def test_links_relationships_backup_and_change_export(self) -> None:
+        first = self.create_work_item(
+            links=[{"type": "ticket", "target": "PROJECT-123", "role": "source"}]
+        )
+        second = self.create_work_item("Follow-up task")
+        first_id = first["record"]["id"]
+        second_id = second["record"]["id"]
+        self.checkpoint(
+            {
+                "record_id": first_id,
+                "relationships": [{"relationship": "blocks", "target_record_id": second_id}],
+            }
+        )
+
+        manifest = self.service.get(first_id)
+        self.assertEqual("PROJECT-123", manifest["links"][0]["target"])
+        self.assertEqual(second_id, manifest["relationships"][0]["target_record_id"])
+        self.assertGreaterEqual(len(self.service.export_changes()), 3)
+
+        destination = self.root / "backups" / "snapshot.sqlite3"
+        self.service.backup(destination)
+        backup = sqlite3.connect(destination)
+        try:
+            self.assertEqual(2, backup.execute("SELECT COUNT(*) FROM records").fetchone()[0])
+        finally:
+            backup.close()
+
+    def test_rejects_likely_secret_material(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "secret material"):
+            self.create_work_item(summary="password" + "=" + "placeholder-value")
+
+    def test_source_tree_storage_is_rejected(self) -> None:
+        source_root = Path(__file__).resolve().parents[1]
+        with self.assertRaisesRegex(ValidationError, "source repository"):
+            resolve_paths(data_dir=str(source_root / "personal-data"))
+
+    def test_multiple_writer_connections(self) -> None:
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(4)
+
+        def write(index: int) -> None:
+            connection = connect(self.database)
+            try:
+                barrier.wait()
+                service = WorklogService(SQLiteRepository(connection), device_id=f"device-{index}")
+                service.checkpoint(
+                    CheckpointInput(
+                        record_type="work-item",
+                        title=f"Concurrent item {index}",
+                        payload={"objective": f"Write item {index}"},
+                    ),
+                    idempotency_key=f"writer-{index}",
+                    agent="concurrency-test",
+                    session_id=f"session-{index}",
+                )
+            except BaseException as exc:  # surfaced in the parent test thread
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=write, args=(index,)) for index in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertFalse(errors, errors)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(4, self.service.doctor()["counts"]["records"])
+
+
+if __name__ == "__main__":
+    unittest.main()

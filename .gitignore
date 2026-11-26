@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.venv/
+
+# Personal worklog data must never enter the source repository.
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+backups/
+exports/
+generated-reports/
