@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import unicodedata
 from pathlib import Path
 
 from .errors import WorklogError
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 5
 
 
 MIGRATION_1 = """
@@ -185,6 +187,326 @@ CREATE INDEX changes_time ON changes(occurred_at, change_id);
 """
 
 
+MIGRATION_2 = """
+CREATE TABLE IF NOT EXISTS application_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS relationships_one_containment_parent
+ON record_relationships(source_record_id)
+WHERE relationship = 'part-of';
+"""
+
+
+MIGRATION_3 = """
+CREATE TABLE IF NOT EXISTS project_aliases (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    alias TEXT NOT NULL,
+    normalized_alias TEXT NOT NULL,
+    alias_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, normalized_alias)
+);
+
+CREATE TABLE IF NOT EXISTS project_locators (
+    locator_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    locator_type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    role TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    device_id TEXT,
+    verified_at TEXT,
+    verification_basis TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS project_locators_global_unique
+ON project_locators(locator_type, normalized_value)
+WHERE scope = 'global';
+
+CREATE UNIQUE INDEX IF NOT EXISTS project_locators_device_unique
+ON project_locators(locator_type, normalized_value, device_id)
+WHERE scope = 'device';
+
+CREATE TABLE IF NOT EXISTS project_evidence (
+    evidence_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    evidence_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    role TEXT NOT NULL,
+    version_or_digest TEXT,
+    observed_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(project_id, evidence_type, target, role)
+);
+
+CREATE TABLE IF NOT EXISTS record_projects (
+    record_id TEXT NOT NULL REFERENCES records(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    role TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    agent TEXT,
+    session_id TEXT,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY(record_id, project_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS record_projects_one_primary
+ON record_projects(record_id)
+WHERE role = 'primary';
+
+CREATE INDEX IF NOT EXISTS record_projects_project_record
+ON record_projects(project_id, record_id);
+
+CREATE TABLE IF NOT EXISTS record_workstreams (
+    record_id TEXT NOT NULL REFERENCES records(id),
+    workstream_id TEXT NOT NULL REFERENCES workstreams(id),
+    role TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    agent TEXT,
+    session_id TEXT,
+    device_id TEXT NOT NULL,
+    PRIMARY KEY(record_id, workstream_id)
+);
+
+CREATE TABLE IF NOT EXISTS project_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    suggested_project_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    normalized_display_name TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    existence_basis TEXT NOT NULL,
+    proposal_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    proposed_by_agent TEXT,
+    proposed_by_session TEXT,
+    proposed_on_device TEXT,
+    reviewed_at TEXT,
+    resolved_project_id TEXT REFERENCES projects(id),
+    rejection_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS project_proposals_status_created
+ON project_proposals(status, created_at);
+"""
+
+
+MIGRATION_4 = """
+CREATE TABLE IF NOT EXISTS workstream_aliases (
+    workstream_id TEXT NOT NULL REFERENCES workstreams(id),
+    alias TEXT NOT NULL,
+    normalized_alias TEXT NOT NULL,
+    alias_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(workstream_id, normalized_alias)
+);
+
+CREATE INDEX IF NOT EXISTS workstream_aliases_lookup
+ON workstream_aliases(normalized_alias, workstream_id);
+
+CREATE TABLE IF NOT EXISTS record_aliases (
+    record_id TEXT NOT NULL REFERENCES records(id),
+    alias TEXT NOT NULL,
+    normalized_alias TEXT NOT NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY(record_id, normalized_alias)
+);
+
+CREATE INDEX IF NOT EXISTS record_aliases_lookup
+ON record_aliases(normalized_alias, record_id);
+
+CREATE INDEX IF NOT EXISTS record_workstreams_workstream_record
+ON record_workstreams(workstream_id, record_id);
+
+CREATE INDEX IF NOT EXISTS record_tags_tag_record
+ON record_tags(tag_id, record_id);
+
+CREATE INDEX IF NOT EXISTS tags_normalized_name_lookup
+ON tags(normalized_name, id);
+
+CREATE INDEX IF NOT EXISTS changes_entity_cursor
+ON changes(entity_type, entity_id, occurred_at, change_id);
+"""
+
+
+MIGRATION_5 = """
+CREATE TABLE IF NOT EXISTS workstream_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    suggested_workstream_id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    display_name TEXT NOT NULL,
+    normalized_display_name TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    proposal_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    proposed_by_agent TEXT,
+    proposed_by_session TEXT,
+    proposed_on_device TEXT,
+    reviewed_at TEXT,
+    resolved_workstream_id TEXT REFERENCES workstreams(id),
+    rejection_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS workstream_proposals_status_created
+ON workstream_proposals(status, created_at);
+"""
+
+
+PROJECT_COLUMN_ADDITIONS = {
+    "summary": "TEXT NOT NULL DEFAULT ''",
+    "status": "TEXT NOT NULL DEFAULT 'active'",
+    "existence_basis": "TEXT NOT NULL DEFAULT 'user_confirmed'",
+    "project_created_at": "TEXT",
+    "registered_at": "TEXT",
+    "archived_at": "TEXT",
+    "merged_into_project_id": "TEXT REFERENCES projects(id)",
+    "registration_authority": "TEXT",
+    "registered_by_agent": "TEXT",
+    "registered_by_session": "TEXT",
+    "registered_on_device": "TEXT",
+}
+
+PROJECT_PROPOSAL_COLUMN_ADDITIONS = {
+    "proposed_by_agent": "TEXT",
+    "proposed_by_session": "TEXT",
+    "proposed_on_device": "TEXT",
+}
+
+WORKSTREAM_COLUMN_ADDITIONS = {
+    "summary": "TEXT NOT NULL DEFAULT ''",
+    "status": "TEXT NOT NULL DEFAULT 'active'",
+    "registered_at": "TEXT",
+    "archived_at": "TEXT",
+    "registration_authority": "TEXT",
+    "registered_by_agent": "TEXT",
+    "registered_by_session": "TEXT",
+    "registered_on_device": "TEXT",
+    "merged_into_workstream_id": "TEXT REFERENCES workstreams(id)",
+}
+
+TAG_COLUMN_ADDITIONS = {
+    "normalized_name": "TEXT",
+}
+
+
+def _column_names(connection: sqlite3.Connection, table: str) -> set[str]:
+    return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
+def _add_missing_columns(
+    connection: sqlite3.Connection,
+    table: str,
+    additions: dict[str, str],
+) -> None:
+    present = _column_names(connection, table)
+    for column, declaration in additions.items():
+        if column not in present:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
+def _normalized_project_name(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(normalized.split())
+
+
+def _legacy_aliases(aliases_json: str) -> list[str]:
+    try:
+        aliases = json.loads(aliases_json)
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(aliases, list):
+        return []
+    return [
+        alias.strip()
+        for alias in aliases
+        if isinstance(alias, str) and alias.strip()
+    ]
+
+
+def _ensure_project_schema(connection: sqlite3.Connection) -> None:
+    """Finish migration 3 safely after an interrupted schema change."""
+
+    _add_missing_columns(connection, "projects", PROJECT_COLUMN_ADDITIONS)
+    connection.execute("UPDATE projects SET registered_at = created_at WHERE registered_at IS NULL")
+    connection.executescript(MIGRATION_3)
+    _add_missing_columns(
+        connection,
+        "project_proposals",
+        PROJECT_PROPOSAL_COLUMN_ADDITIONS,
+    )
+    for project_id, display_name, created_at in connection.execute(
+        "SELECT id, display_name, created_at FROM projects"
+    ):
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO project_aliases(
+                project_id, alias, normalized_alias, alias_type, created_at
+            ) VALUES (?, ?, ?, 'name', ?)
+            """,
+            (project_id, display_name, _normalized_project_name(display_name), created_at),
+        )
+
+
+def _ensure_v4_schema(connection: sqlite3.Connection) -> None:
+    """Finish migration 4 safely after an interrupted schema change."""
+
+    _add_missing_columns(connection, "workstreams", WORKSTREAM_COLUMN_ADDITIONS)
+    _add_missing_columns(connection, "tags", TAG_COLUMN_ADDITIONS)
+    connection.execute(
+        "UPDATE workstreams SET registered_at = created_at WHERE registered_at IS NULL"
+    )
+    for tag_id, display_name in connection.execute("SELECT id, display_name FROM tags"):
+        connection.execute(
+            "UPDATE tags SET normalized_name = ? WHERE id = ?",
+            (_normalized_project_name(display_name), tag_id),
+        )
+    connection.executescript(MIGRATION_4)
+    for workstream_id, display_name, aliases_json, created_at in connection.execute(
+        "SELECT id, display_name, aliases_json, created_at FROM workstreams"
+    ):
+        aliases = [(display_name, "name")]
+        aliases.extend(
+            (alias, "name") for alias in _legacy_aliases(aliases_json)
+        )
+        for alias, alias_type in aliases:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO workstream_aliases(
+                    workstream_id, alias, normalized_alias, alias_type, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    workstream_id,
+                    alias,
+                    _normalized_project_name(alias),
+                    alias_type,
+                    created_at,
+                ),
+            )
+    primary_conflict = connection.execute(
+        "SELECT 1 FROM record_workstreams WHERE role = 'primary' "
+        "GROUP BY record_id HAVING COUNT(*) > 1 LIMIT 1"
+    ).fetchone()
+    if primary_conflict is None:
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS record_workstreams_one_primary "
+            "ON record_workstreams(record_id) WHERE role = 'primary'"
+        )
+
+
+def _ensure_v5_schema(connection: sqlite3.Connection) -> None:
+    """Finish migration 5 safely after an interrupted schema change."""
+
+    _add_missing_columns(connection, "workstreams", WORKSTREAM_COLUMN_ADDITIONS)
+    connection.executescript(MIGRATION_5)
+
+
 def connect(database: Path) -> sqlite3.Connection:
     database.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database, timeout=5.0)
@@ -193,7 +515,11 @@ def connect(database: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA busy_timeout = 5000")
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA synchronous = NORMAL")
-    migrate(connection)
+    try:
+        migrate(connection)
+    except Exception:
+        connection.close()
+        raise
     return connection
 
 
@@ -215,4 +541,46 @@ def migrate(connection: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
             "VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
         )
+        connection.commit()
+        current = 1
+    if current < 2:
+        connection.executescript(MIGRATION_2)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+        )
+        connection.commit()
+        current = 2
+    if current < 3:
+        _ensure_project_schema(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+        )
+        connection.commit()
+        current = 3
+    elif current == 3:
+        _ensure_project_schema(connection)
+        connection.commit()
+    if current < 4:
+        _ensure_v4_schema(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+        )
+        connection.commit()
+        current = 4
+    elif current == 4:
+        _ensure_v4_schema(connection)
+        connection.commit()
+    if current < 5:
+        _ensure_v5_schema(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (5, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+        )
+        connection.commit()
+        current = 5
+    elif current == 5:
+        _ensure_v5_schema(connection)
         connection.commit()

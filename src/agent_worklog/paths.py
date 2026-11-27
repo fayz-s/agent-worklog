@@ -20,6 +20,7 @@ class ApplicationPaths:
     database: Path
     state_dir: Path
     device_file: Path
+    config_file: Path
 
 
 def _xdg_path(variable: str, fallback: Path) -> Path:
@@ -55,12 +56,14 @@ def resolve_paths(*, data_dir: str | None = None, database: str | None = None) -
         else selected_data / "worklog.sqlite3"
     )
     state_dir = (_xdg_path("XDG_STATE_HOME", home / ".local" / "state") / APP_NAME).resolve()
+    config_dir = (_xdg_path("XDG_CONFIG_HOME", home / ".config") / APP_NAME).resolve()
 
     return ApplicationPaths(
         data_dir=selected_data,
         database=selected_database,
         state_dir=state_dir,
         device_file=state_dir / "device.json",
+        config_file=config_dir / "settings.json",
     )
 
 

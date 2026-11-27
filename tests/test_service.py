@@ -179,13 +179,21 @@ class WorklogServiceTest(unittest.TestCase):
         self.checkpoint(
             {
                 "record_id": first_id,
-                "relationships": [{"relationship": "blocks", "target_record_id": second_id}],
+                "relationships": [{"relationship": "depends-on", "target_record_id": second_id}],
             }
         )
 
         manifest = self.service.get(first_id)
         self.assertEqual("PROJECT-123", manifest["links"][0]["target"])
         self.assertEqual(second_id, manifest["relationships"][0]["target_record_id"])
+        related = self.service.query(
+            QueryInput(
+                related_record_id=second_id,
+                relationship="depends-on",
+                relationship_direction="outgoing",
+            )
+        )
+        self.assertEqual([first_id], [item["id"] for item in related["results"]])
         self.assertGreaterEqual(len(self.service.export_changes()), 3)
 
         destination = self.root / "backups" / "snapshot.sqlite3"
@@ -195,6 +203,127 @@ class WorklogServiceTest(unittest.TestCase):
             self.assertEqual(2, backup.execute("SELECT COUNT(*) FROM records").fetchone()[0])
         finally:
             backup.close()
+
+    def test_nested_hierarchy_query_tree_and_scoped_resolution(self) -> None:
+        root = self.create_work_item("Evaluate agent harnesses")
+        root_id = root["record"]["id"]
+        child = self.checkpoint(
+            {
+                "record_type": "investigation",
+                "title": "Evaluate Codex app-server",
+                "parent_record_id": root_id,
+                "payload": {"question": "Can app-server replace the current harness?"},
+            },
+            session="child-session",
+        )
+        child_id = child["record"]["id"]
+        grandchild = self.checkpoint(
+            {
+                "record_type": "investigation",
+                "title": "Inspect interruption support",
+                "parent_record_id": child_id,
+                "status": "concluded",
+                "payload": {
+                    "question": "Can app-server interrupt one worker?",
+                    "conclusion": "Yes, by thread identifier.",
+                },
+            },
+            session="grandchild-session",
+        )
+
+        direct = self.service.query(QueryInput(parent_record_id=root_id))
+        self.assertEqual([child_id], [item["id"] for item in direct["results"]])
+        descendants = self.service.query(QueryInput(ancestor_record_id=root_id))
+        self.assertEqual(
+            {child_id, grandchild["record"]["id"]},
+            {item["id"] for item in descendants["results"]},
+        )
+        tree = self.service.get(root_id, section="tree", tree_depth=2)
+        self.assertEqual(3, len(tree["nodes"]))
+        self.assertEqual(2, tree["rollup"]["descendants"])
+        self.assertEqual(1, tree["rollup"]["statuses"]["concluded"])
+
+        resolved = self.service.resolve(
+            ResolveInput(parent_record_id=root_id, record_type="investigation")
+        )
+        self.assertEqual("resume", resolved["result"])
+        self.assertEqual(child_id, resolved["record"]["id"])
+
+    def test_hierarchy_integrity_depth_and_audited_reparenting(self) -> None:
+        root = self.create_work_item("Root")
+        other_root = self.checkpoint(
+            {
+                "record_type": "work-item",
+                "title": "Other root",
+                "payload": {"objective": "Hold another investigation tree"},
+            },
+            session="other-root",
+        )
+        child = self.checkpoint(
+            {
+                "record_type": "investigation",
+                "title": "Child",
+                "parent_record_id": root["record"]["id"],
+                "payload": {"question": "Child question"},
+            },
+            session="child",
+        )
+        child_id = child["record"]["id"]
+
+        with self.assertRaisesRegex(ValidationError, "correction_reason"):
+            self.checkpoint(
+                {"record_id": child_id, "parent_record_id": other_root["record"]["id"]},
+                session="child",
+            )
+        moved = self.checkpoint(
+            {
+                "record_id": child_id,
+                "parent_record_id": other_root["record"]["id"],
+                "correction_reason": "The investigation belongs to the other umbrella",
+            },
+            session="child",
+        )
+        self.assertEqual(1, moved["inserted"]["relationships"])
+        self.assertEqual(1, moved["removed"]["relationships"])
+
+        self.service.set_max_containment_depth(1)
+        with self.assertRaisesRegex(ValidationError, "exceeds configured maximum"):
+            self.checkpoint(
+                {
+                    "record_type": "investigation",
+                    "title": "Too deep",
+                    "parent_record_id": child_id,
+                    "payload": {"question": "Nested too deeply?"},
+                },
+                session="too-deep",
+            )
+        with self.assertRaisesRegex(ValidationError, "cycle"):
+            self.checkpoint(
+                {
+                    "record_id": other_root["record"]["id"],
+                    "parent_record_id": child_id,
+                    "correction_reason": "Invalid cycle test",
+                },
+                session="other-root",
+            )
+        decision = self.checkpoint(
+            {
+                "record_type": "decision",
+                "title": "Choose a harness",
+                "payload": {"decision": "Continue evaluating"},
+            },
+            session="decision-parent",
+        )
+        with self.assertRaisesRegex(ValidationError, "Decisions cannot"):
+            self.checkpoint(
+                {
+                    "record_type": "investigation",
+                    "title": "Invalid decision child",
+                    "parent_record_id": decision["record"]["id"],
+                    "payload": {"question": "Can a decision contain this?"},
+                },
+                session="invalid-decision-child",
+            )
 
     def test_rejects_likely_secret_material(self) -> None:
         with self.assertRaisesRegex(ValidationError, "secret material"):
@@ -238,6 +367,11 @@ class WorklogServiceTest(unittest.TestCase):
         self.assertFalse(errors, errors)
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertEqual(4, self.service.doctor()["counts"]["records"])
+
+    def test_repository_lists_active_records(self) -> None:
+        created = self.create_work_item()
+        records = SQLiteRepository(self.connection).list_records()
+        self.assertEqual([created["record"]["id"]], [record["id"] for record in records])
 
 
 if __name__ == "__main__":
