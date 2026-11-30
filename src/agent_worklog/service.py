@@ -39,6 +39,7 @@ from .project_models import (
     WorkstreamResolveInput,
     WorkstreamUpdateInput,
 )
+from .query_fields import DEFAULT_QUERY_FIELDS, QUERY_FIELDS, query_fields_text
 from .repository import SQLiteRepository
 from .settings import (
     DEFAULT_MAX_CONTAINMENT_DEPTH,
@@ -71,27 +72,6 @@ ID_PREFIXES = {
     "investigation": "INV",
     "work-item": "WORK",
 }
-DEFAULT_FIELDS = ("id", "record_type", "title", "type_status", "summary", "project_id", "workstream_id", "updated_at")
-QUERY_FIELDS = frozenset(
-    {
-        "id",
-        "record_type",
-        "schema_version",
-        "title",
-        "summary",
-        "project_id",
-        "workstream_id",
-        "type_status",
-        "started_at",
-        "closed_at",
-        "created_at",
-        "updated_at",
-        "projects",
-        "workstreams",
-        "facets",
-        "aliases",
-    }
-)
 CONTAINMENT_RELATIONSHIP = "part-of"
 CONTAINMENT_PARENT_TYPES = frozenset({"investigation", "work-item"})
 ROLE_VIEW_COLLECTION_LIMIT = 20
@@ -2061,10 +2041,13 @@ class WorklogService:
                 + ")"
             )
             parameters.extend(relation_parameters)
-        selected_fields = request.fields or list(DEFAULT_FIELDS)
+        selected_fields = request.fields or list(DEFAULT_QUERY_FIELDS)
         unknown_fields = set(selected_fields) - QUERY_FIELDS
         if unknown_fields:
-            raise ValidationError(f"Unsupported query fields: {', '.join(sorted(unknown_fields))}")
+            raise ValidationError(
+                f"Unsupported query fields: {', '.join(sorted(unknown_fields))}. "
+                f"Supported fields: {query_fields_text()}"
+            )
         date_column = {"started": "started_at", "closed": "closed_at", "updated": "updated_at"}[request.basis]
         from_time = to_utc_text(request.from_time)
         to_time = to_utc_text(request.to_time)
@@ -2706,7 +2689,7 @@ class WorklogService:
     ) -> dict[str, Any]:
         if record is None:
             raise NotFoundError("Record disappeared during operation")
-        fields = list(DEFAULT_FIELDS)
+        fields = list(DEFAULT_QUERY_FIELDS)
         if include_dates:
             fields.extend(["started_at", "closed_at", "created_at"])
         result = {field: record[field] for field in fields}

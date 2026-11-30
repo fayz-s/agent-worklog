@@ -19,7 +19,7 @@ Do not activate it for routine questions, syntax explanations, trivial localized
 
 ## Retrieval and continuation
 
-- Use `retrieve --input` for progressive retrieval and `query` for bounded browsing with pagination, context budgets, and link, facet, alias, project, or workstream filters.
+- Use `query` for bounded browsing and `retrieve` for resolving one record into a role-oriented view. Load `guidance --operation query` or `guidance --operation retrieve` for a complete executable command contract; load this conceptual view only when choosing or auditing the retrieval strategy.
 - Use selective `get` sections. `resume`, `task`, and `graph` are bounded read models; requesting them does not resume or modify work.
 - Use bounded `changes`, `portfolio`, and enriched pending-list views for synchronization, cross-work summaries, and ambiguity review.
 - Retrieval is non-mutating. It must not register entities, add memberships, change records, merge candidates, or infer that one record continues another.

@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sqlite3
+import stat
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from typer.testing import CliRunner
 
 from agent_worklog.backfill import BackfillStore, CandidateInput, SourceConversationInput
 from agent_worklog.cli import app
+from agent_worklog.database import connect
 from agent_worklog.models import CheckpointInput
 
 
@@ -78,6 +83,77 @@ class CliTest(unittest.TestCase):
         self.assertEqual(2, result.exit_code)
         self.assertIn("not valid JSON", result.stderr)
         self.assertEqual("", result.stdout)
+
+    def test_read_commands_use_read_only_storage_and_explain_invalid_inputs(self) -> None:
+        created = self.invoke(
+            ["checkpoint", "--input", "-"],
+            json.dumps(
+                {
+                    "record_type": "investigation",
+                    "title": "Coverage prompt comparison",
+                    "payload": {"question": "Where is the coverage gap?"},
+                }
+            ),
+        )
+        self.assertEqual(0, created.exit_code, created.output)
+        record_id = json.loads(created.stdout)["record"]["id"]
+
+        with patch("agent_worklog.cli.connect", wraps=connect) as open_database:
+            queried = self.invoke(
+                ["query", "--text", "coverage", "--field", "id", "--field", "title"]
+            )
+        self.assertEqual(0, queried.exit_code, queried.output)
+        self.assertTrue(open_database.call_args.kwargs["read_only"])
+
+        if os.name != "nt":
+            database = self.data / "worklog.sqlite3"
+            data_mode = stat.S_IMODE(self.data.stat().st_mode)
+            database_mode = stat.S_IMODE(database.stat().st_mode)
+            try:
+                database.chmod(0o400)
+                self.data.chmod(0o500)
+                permission_bounded_query = self.invoke(
+                    ["query", "--text", "coverage", "--field", "id"]
+                )
+                self.assertEqual(
+                    0,
+                    permission_bounded_query.exit_code,
+                    permission_bounded_query.output,
+                )
+            finally:
+                self.data.chmod(data_mode)
+                database.chmod(database_mode)
+
+        with patch("agent_worklog.cli.connect", wraps=connect) as open_database:
+            retrieved = self.invoke(
+                ["retrieve", "--input", "-"],
+                json.dumps({"record_id": record_id, "view": "summary"}),
+            )
+        self.assertEqual(0, retrieved.exit_code, retrieved.output)
+        self.assertTrue(open_database.call_args.kwargs["read_only"])
+
+        reader = connect(self.data / "worklog.sqlite3", read_only=True)
+        try:
+            self.assertEqual(1, reader.execute("PRAGMA query_only").fetchone()[0])
+            with self.assertRaises(sqlite3.OperationalError):
+                reader.execute("DELETE FROM records")
+        finally:
+            reader.close()
+
+        unsupported = self.invoke(["query", "--field", "evidence"])
+        self.assertEqual(2, unsupported.exit_code)
+        self.assertIn("Unsupported query fields: evidence", unsupported.stderr)
+        self.assertIn("Supported fields: aliases", unsupported.stderr)
+
+        literal_input = self.invoke(["retrieve", "--input", "coverage prompt comparison"])
+        self.assertEqual(2, literal_input.exit_code)
+        self.assertIn("expects a JSON object file path", literal_input.stderr)
+        self.assertIn("does not accept literal text", literal_input.stderr)
+
+        query_help = self.invoke(["query", "--help"])
+        self.assertEqual(0, query_help.exit_code, query_help.output)
+        self.assertIn("Supported:", query_help.stdout)
+        self.assertIn("aliases, closed_at", query_help.stdout)
 
     def test_project_registry_cli(self) -> None:
         registration = {
@@ -147,10 +223,24 @@ class CliTest(unittest.TestCase):
         self.assertEqual(5, version_payload["version"])
         self.assertRegex(version_payload["sha256"], r"^[0-9a-f]{64}$")
 
+        query_guidance = self.invoke(["guidance", "--operation", "query"])
+        self.assertEqual(0, query_guidance.exit_code, query_guidance.output)
+        self.assertIn("# Agent Worklog Operation: Query", query_guidance.stdout)
+        self.assertIn("Supported fields:", query_guidance.stdout)
+        self.assertIn("aliases, closed_at, created_at", query_guidance.stdout)
+        self.assertIn("--text \"coverage gap\"", query_guidance.stdout)
+
+        retrieve_guidance = self.invoke(["guidance", "--operation", "retrieve"])
+        self.assertEqual(0, retrieve_guidance.exit_code, retrieve_guidance.output)
+        self.assertIn("never accepts literal search text", retrieve_guidance.stdout)
+        self.assertIn("agent-worklog retrieve --input -", retrieve_guidance.stdout)
+        self.assertIn('"hint":"coverage prompt comparison"', retrieve_guidance.stdout)
+
         capabilities = self.invoke(["capabilities"])
         self.assertEqual(0, capabilities.exit_code, capabilities.output)
         capabilities_payload = json.loads(capabilities.stdout)
         self.assertEqual(5, capabilities_payload["agent_protocol_version"])
+        self.assertEqual(["query", "retrieve"], capabilities_payload["guidance_operations"])
         self.assertTrue(
             {
                 "guidance",
@@ -194,6 +284,11 @@ class CliTest(unittest.TestCase):
         contract = self.invoke(["contract", "checkpoint", "--type", "decision"])
         self.assertEqual(0, contract.exit_code, contract.output)
         self.assertIn("decision_authority", json.loads(contract.stdout)["payload_schema"]["properties"])
+
+        query_contract = json.loads(self.invoke(["contract", "query"]).stdout)
+        self.assertIn("summary", query_contract["default_output_fields"])
+        self.assertIn("aliases", query_contract["supported_output_fields"])
+        self.assertNotIn("evidence", query_contract["supported_output_fields"])
 
         review_contract = self.invoke(["contract", "backfill-review"])
         self.assertEqual(1, json.loads(review_contract.stdout)["contract_version"])

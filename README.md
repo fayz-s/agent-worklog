@@ -50,7 +50,14 @@ agent-worklog resolve --type work-item --session-id "$AGENT_SESSION_ID" --cwd "$
 agent-worklog checkpoint --input - --session-id "$AGENT_SESSION_ID" --agent codex
 ```
 
-The guidance output carries the protocol digest and can be cached until `agent-worklog guidance --version` reports a change. Load `retrieval`, `hierarchy`, `delegation`, `projects`, or `backfill` views only when that concern is active. `agent-worklog guidance --view full`, `capabilities`, command help, and full operation contracts are maintenance or unfamiliar-operation fallbacks; all guidance and discovery commands avoid opening storage.
+Routine reading needs one command-specific guide followed by that command:
+
+```bash
+agent-worklog guidance --operation query
+agent-worklog guidance --operation retrieve
+```
+
+The guidance output carries the protocol digest and can be cached until `agent-worklog guidance --version` reports a change. Operation guidance contains the complete concise execution contract; conceptual `retrieval`, `hierarchy`, `delegation`, `projects`, or `backfill` views are needed only when that concern or strategy is active. `agent-worklog guidance --view full`, `capabilities`, command help, and machine-readable contracts are maintenance or unfamiliar-operation fallbacks. Guidance and discovery commands avoid opening storage, and data-reading commands open existing storage in enforced read-only mode.
 
 Resolve the current context before deciding whether to resume or create work:
 
@@ -168,13 +175,14 @@ agent-worklog query --workstream incident-response --facet timeout --alias proxy
 agent-worklog query --day 2026-11-26 --basis updated
 ```
 
-Queries support pagination and context budgets as well as link, facet, alias, project, and workstream filters. Use `agent-worklog query --help` or contract discovery for the installed request surface.
+Queries support pagination and context budgets as well as link, facet, alias, project, and workstream filters. Use `agent-worklog guidance --operation query` for the complete concise request surface, including every supported output field.
 
 `project_memberships` and `workstream_memberships` are explicit organisation. Legacy scalar project and workstream labels remain queryable for compatibility but never create registry entries or memberships. A new child inherits a sole project membership; a child of a multi-project parent requires explicit memberships.
 
 Retrieve progressively and only what is needed. Start with exact record IDs, registered entity IDs, stable locators, and aliases in a narrow scope; then widen to filtered or semantic retrieval under an explicit budget. Semantic similarity can suggest candidates, but it must never mutate records, merge identities, or decide that work should continue automatically.
 
 ```bash
+agent-worklog guidance --operation retrieve
 agent-worklog retrieve --input retrieval.json
 agent-worklog get WORK-20261126-ABC123 --section summary
 agent-worklog get WORK-20261126-ABC123 --section timeline --max-events 20

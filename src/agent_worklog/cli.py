@@ -30,7 +30,14 @@ from .models import (
     RetrieveInput,
 )
 from .paths import ApplicationPaths, ensure_outside_source_repository, load_or_create_device_id, resolve_paths
-from .protocol import AGENT_PROTOCOL_VERSION, GUIDANCE_VIEWS, guidance_text, protocol_metadata
+from .protocol import (
+    AGENT_PROTOCOL_VERSION,
+    GUIDANCE_OPERATIONS,
+    GUIDANCE_VIEWS,
+    guidance_text,
+    operation_guidance_text,
+    protocol_metadata,
+)
 from .project_models import (
     ProjectApprovalInput,
     ProjectMergeInput,
@@ -46,6 +53,7 @@ from .project_models import (
     WorkstreamUpdateInput,
 )
 from .record_types import default_registry
+from .query_fields import DEFAULT_QUERY_FIELDS, QUERY_FIELDS, query_fields_text
 from .repository import SQLiteRepository
 from .service import WorklogService
 from .settings import ClientSettings, load_client_settings, save_client_settings, update_client_setting
@@ -85,24 +93,37 @@ class Runtime:
     _connection: sqlite3.Connection | None = None
     _service: WorklogService | None = None
     _client_settings: ClientSettings | None = None
+    _read_only: bool | None = None
 
     def client_settings(self) -> ClientSettings:
         if self._client_settings is None:
             self._client_settings = load_client_settings(self.paths.config_file)
         return self._client_settings
 
-    def service(self) -> WorklogService:
+    def service(self, *, read_only: bool = False) -> WorklogService:
         if self._service is None:
-            logger.debug("Opening worklog database at {}", self.paths.database)
-            self._connection = connect(self.paths.database)
+            logger.debug(
+                "Opening worklog database at {} in {} mode",
+                self.paths.database,
+                "read-only" if read_only else "read-write",
+            )
+            self._connection = connect(self.paths.database, read_only=read_only)
+            self._read_only = read_only
             settings = self.client_settings()
+            device_id = (
+                load_or_create_device_id(self.paths)
+                if not read_only or self.paths.device_file.is_file()
+                else "unregistered-read-only-device"
+            )
             self._service = WorklogService(
                 SQLiteRepository(self._connection),
-                device_id=load_or_create_device_id(self.paths),
+                device_id=device_id,
                 timezone_name=settings.default_timezone,
                 default_tree_depth=settings.default_tree_depth,
                 max_tree_nodes=settings.max_tree_nodes,
             )
+        elif self._read_only != read_only:
+            raise WorklogError("A runtime cannot mix read-only and read-write database access")
         return self._service
 
     def close(self) -> None:
@@ -110,6 +131,7 @@ class Runtime:
             self._connection.close()
             self._connection = None
             self._service = None
+            self._read_only = None
 
 
 @app.callback()
@@ -142,10 +164,15 @@ def configure(
 @app.command("guidance")
 def guidance_command(
     version: bool = typer.Option(False, "--version", help="Print only the protocol version and digest."),
-    view: str = typer.Option(
-        "core",
+    view: str | None = typer.Option(
+        None,
         "--view",
-        help="Bounded view: core, capture, retrieval, hierarchy, delegation, projects, backfill, or full.",
+        help="Conceptual view; defaults to core.",
+    ),
+    operation: str | None = typer.Option(
+        None,
+        "--operation",
+        help="Complete bounded execution guide: query or retrieve.",
     ),
     record_type: str | None = typer.Option(
         None,
@@ -158,7 +185,12 @@ def guidance_command(
     if version:
         _write_json(protocol_metadata())
         return
-    guidance = _execute(lambda: guidance_text(view, record_type=record_type))
+    if operation is not None:
+        if view is not None or record_type is not None:
+            raise typer.BadParameter("--operation cannot be combined with --view or --type")
+        guidance = _execute(lambda: operation_guidance_text(operation))
+    else:
+        guidance = _execute(lambda: guidance_text(view or "core", record_type=record_type))
     typer.echo(guidance, nl=not guidance.endswith("\n"))
 
 
@@ -181,6 +213,7 @@ def capabilities_command() -> None:
             "version": VERSION,
             "database_schema_version": SCHEMA_VERSION,
             "agent_protocol_version": AGENT_PROTOCOL_VERSION,
+            "guidance_operations": list(GUIDANCE_OPERATIONS),
             "operations": [
                 "guidance",
                 "capabilities",
@@ -287,7 +320,12 @@ def contract_command(
         if operation == "retrieve":
             return {"operation": operation, "input_schema": RetrieveInput.model_json_schema()}
         if operation == "query":
-            return {"operation": operation, "input_schema": QueryInput.model_json_schema()}
+            return {
+                "operation": operation,
+                "input_schema": QueryInput.model_json_schema(),
+                "default_output_fields": list(DEFAULT_QUERY_FIELDS),
+                "supported_output_fields": sorted(QUERY_FIELDS),
+            }
         if operation == "project-register":
             return {"operation": operation, "input_schema": ProjectRegistrationInput.model_json_schema()}
         if operation == "project-resolve":
@@ -484,7 +522,7 @@ def _runtime(ctx: typer.Context) -> Runtime:
 def config_show_command(ctx: typer.Context) -> None:
     """Show effective database and client settings."""
 
-    _write_json(_execute(lambda: _runtime(ctx).service().settings()))
+    _write_json(_execute(lambda: _runtime(ctx).service(read_only=True).settings()))
 
 
 @config_app.command("set")
@@ -522,7 +560,10 @@ def _read_object(source: str) -> dict[str, Any]:
         raw = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
         value = json.loads(raw)
     except OSError as exc:
-        raise ValidationError(f"Unable to read input {source!r}: {exc}") from exc
+        raise ValidationError(
+            f"Unable to read input {source!r}: {exc}. --input expects a JSON object "
+            "file path or '-' for JSON on stdin; it does not accept literal text"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise ValidationError(f"Input is not valid JSON: {exc}") from exc
     if not isinstance(value, dict):
@@ -564,7 +605,7 @@ def project_resolve_command(
     """Resolve an ID, alias, or stable locator against registered projects."""
 
     result = _execute(
-        lambda: _runtime(ctx).service().resolve_project(
+        lambda: _runtime(ctx).service(read_only=True).resolve_project(
             ProjectResolveInput.model_validate(
                 {
                     "project_id": project_id,
@@ -582,7 +623,7 @@ def project_resolve_command(
 def project_get_command(ctx: typer.Context, project_id: str = typer.Argument(...)) -> None:
     """Retrieve one registered project and its bounded metadata."""
 
-    _write_json(_execute(lambda: _runtime(ctx).service().get_project(project_id)))
+    _write_json(_execute(lambda: _runtime(ctx).service(read_only=True).get_project(project_id)))
 
 
 @project_app.command("list")
@@ -594,7 +635,11 @@ def project_list_command(
     """List registered projects."""
 
     _write_json(
-        _execute(lambda: _runtime(ctx).service().list_projects(status=status, limit=limit))
+        _execute(
+            lambda: _runtime(ctx).service(read_only=True).list_projects(
+                status=status, limit=limit
+            )
+        )
     )
 
 
@@ -663,7 +708,7 @@ def project_proposals_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().list_project_proposals(
+            lambda: _runtime(ctx).service(read_only=True).list_project_proposals(
                 status=status,
                 limit=limit,
             )
@@ -741,7 +786,7 @@ def workstream_resolve_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().resolve_workstream(
+            lambda: _runtime(ctx).service(read_only=True).resolve_workstream(
                 WorkstreamResolveInput(
                     workstream_id=workstream_id,
                     name_or_alias=name_or_alias,
@@ -759,7 +804,11 @@ def workstream_get_command(
 ) -> None:
     """Retrieve one registered workstream."""
 
-    _write_json(_execute(lambda: _runtime(ctx).service().get_workstream(workstream_id)))
+    _write_json(
+        _execute(
+            lambda: _runtime(ctx).service(read_only=True).get_workstream(workstream_id)
+        )
+    )
 
 
 @workstream_app.command("list")
@@ -773,7 +822,7 @@ def workstream_list_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().list_workstreams(
+            lambda: _runtime(ctx).service(read_only=True).list_workstreams(
                 project_id=project_id, status=status, limit=limit
             )
         )
@@ -846,7 +895,7 @@ def workstream_proposals_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().list_workstream_proposals(
+            lambda: _runtime(ctx).service(read_only=True).list_workstream_proposals(
                 status=status,
                 limit=limit,
             )
@@ -943,13 +992,17 @@ def resolve_command(
 @app.command("retrieve")
 def retrieve_command(
     ctx: typer.Context,
-    input_source: str = typer.Option(..., "--input", help="JSON object file, or '-' for stdin."),
+    input_source: str = typer.Option(
+        ...,
+        "--input",
+        help="JSON object file, or '-' for JSON stdin; not literal search text.",
+    ),
 ) -> None:
     """Resolve and retrieve one role-oriented view without mutating storage."""
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().retrieve(
+            lambda: _runtime(ctx).service(read_only=True).retrieve(
                 RetrieveInput.model_validate(_read_object(input_source))
             )
         )
@@ -1015,12 +1068,16 @@ def query_command(
     limit: int = typer.Option(10, "--limit", min=1, max=100),
     offset: int = typer.Option(0, "--offset", min=0),
     max_chars: int | None = typer.Option(None, "--max-chars", min=1),
-    fields: list[str] | None = typer.Option(None, "--field", help="Repeat to select output fields."),
+    fields: list[str] | None = typer.Option(
+        None,
+        "--field",
+        help=f"Repeat to select output fields. Supported: {query_fields_text()}.",
+    ),
 ) -> None:
     """Search records with bounded filters and output."""
 
     result = _execute(
-        lambda: _runtime(ctx).service().query(
+        lambda: _runtime(ctx).service(read_only=True).query(
             QueryInput.model_validate(
                 {
                     "record_type": record_type,
@@ -1082,7 +1139,7 @@ def get_command(
     def operation() -> tuple[WorklogService, dict[str, Any]]:
         if output_format not in {"json", "markdown"}:
             raise ValidationError("Output format must be 'json' or 'markdown'")
-        service = _runtime(ctx).service()
+        service = _runtime(ctx).service(read_only=True)
         return service, service.get(
             record_id,
             section=section,
@@ -1110,7 +1167,9 @@ def pending_list_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().list_pending(limit=limit, offset=offset)
+            lambda: _runtime(ctx).service(read_only=True).list_pending(
+                limit=limit, offset=offset
+            )
         )
     )
 
@@ -1157,7 +1216,7 @@ def changes_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().changes(
+            lambda: _runtime(ctx).service(read_only=True).changes(
                 ChangesInput.model_validate(
                     {
                         "after_time": after_time,
@@ -1184,7 +1243,7 @@ def portfolio_command(
 
     _write_json(
         _execute(
-            lambda: _runtime(ctx).service().portfolio(
+            lambda: _runtime(ctx).service(read_only=True).portfolio(
                 PortfolioInput(
                     project_id=project_id,
                     workstream_id=workstream_id,
@@ -1204,7 +1263,7 @@ def export_command(
     """Export the append-only change journal as NDJSON."""
 
     def operation() -> tuple[list[dict[str, Any]], Path | None]:
-        changes = _runtime(ctx).service().export_changes(since)
+        changes = _runtime(ctx).service(read_only=True).export_changes(since)
         rendered = "".join(json.dumps(change, ensure_ascii=False, sort_keys=True) + "\n" for change in changes)
         if output == "-":
             typer.echo(rendered, nl=False)
@@ -1243,7 +1302,7 @@ def backup_command(
         os.close(descriptor)
         temporary = Path(temporary_name)
         try:
-            result = _runtime(ctx).service().backup(temporary)
+            result = _runtime(ctx).service(read_only=True).backup(temporary)
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -1257,7 +1316,7 @@ def backup_command(
 def doctor_command(ctx: typer.Context) -> None:
     """Check storage, schema, and built-in record types."""
 
-    _write_json(_execute(lambda: _runtime(ctx).service().doctor()))
+    _write_json(_execute(lambda: _runtime(ctx).service(read_only=True).doctor()))
 
 
 def main() -> None:

@@ -507,12 +507,20 @@ def _ensure_v5_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(MIGRATION_5)
 
 
-def connect(database: Path) -> sqlite3.Connection:
-    database.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(database, timeout=5.0)
+def connect(database: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only:
+        uri = f"{database.expanduser().resolve().as_uri()}?mode=ro"
+        connection = sqlite3.connect(uri, timeout=5.0, uri=True)
+    else:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(database, timeout=5.0)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 5000")
+    if read_only:
+        connection.execute("PRAGMA query_only = ON")
+        _validate_read_only_schema(connection)
+        return connection
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA synchronous = NORMAL")
     try:
@@ -521,6 +529,29 @@ def connect(database: Path) -> sqlite3.Connection:
         connection.close()
         raise
     return connection
+
+
+def _validate_read_only_schema(connection: sqlite3.Connection) -> None:
+    try:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations"
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        connection.close()
+        raise WorklogError(
+            "Worklog storage is not initialized; open it once with write access before reading"
+        ) from exc
+    current = int(row[0])
+    if current != SCHEMA_VERSION:
+        connection.close()
+        if current > SCHEMA_VERSION:
+            raise WorklogError(
+                f"Database schema version {current} is newer than supported version {SCHEMA_VERSION}"
+            )
+        raise WorklogError(
+            f"Database schema version {current} requires migration to {SCHEMA_VERSION}; "
+            "open it once with write access before reading"
+        )
 
 
 def migrate(connection: sqlite3.Connection) -> None:
