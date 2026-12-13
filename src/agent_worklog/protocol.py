@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from importlib.resources import files
 from typing import Any
 
 from .errors import ValidationError
+from .operations import OPERATIONS, operation_spec
+from .public_api import MAX_PAGE_SIZE, PROTOCOL_VERSION
 from .query_fields import DEFAULT_QUERY_FIELDS, query_fields_text
 from .record_types import default_registry
+from .schemas import operation_input_schema
 
 
-AGENT_PROTOCOL_VERSION = 5
+AGENT_PROTOCOL_VERSION = PROTOCOL_VERSION
 
 GUIDANCE_VIEWS = (
     "core",
@@ -21,10 +25,9 @@ GUIDANCE_VIEWS = (
     "delegation",
     "projects",
     "backfill",
-    "full",
 )
 
-GUIDANCE_OPERATIONS = ("query", "retrieve")
+GUIDANCE_OPERATIONS = tuple(operation.operation_id for operation in OPERATIONS)
 
 _SECTION_VIEWS = {
     "core": ("Activation", "Record choice", "Content and safety"),
@@ -53,8 +56,10 @@ def protocol_text() -> str:
 
 
 def protocol_metadata() -> dict[str, str | int]:
-    protocol = protocol_text() + "\n\n" + "\n\n".join(
-        _operation_guidance_body(operation) for operation in GUIDANCE_OPERATIONS
+    protocol = protocol_text() + "\n\n" + json.dumps(
+        [operation.public_dict() for operation in OPERATIONS],
+        sort_keys=True,
+        separators=(",", ":"),
     )
     return {
         "version": AGENT_PROTOCOL_VERSION,
@@ -69,13 +74,6 @@ def guidance_text(view: str = "core", *, record_type: str | None = None) -> str:
     if normalized_view not in GUIDANCE_VIEWS:
         expected = ", ".join(GUIDANCE_VIEWS)
         raise ValidationError(f"Unknown guidance view {view!r}; expected one of: {expected}")
-    if normalized_view == "full":
-        if record_type is not None:
-            raise ValidationError("--type is supported only with the capture guidance view")
-        operation_guidance = "\n\n".join(
-            _operation_guidance_body(operation) for operation in GUIDANCE_OPERATIONS
-        )
-        return protocol_text().rstrip() + "\n\n" + operation_guidance + "\n"
     if normalized_view == "capture":
         if not record_type:
             raise ValidationError("Capture guidance requires --type")
@@ -92,43 +90,39 @@ def operation_guidance_text(operation: str) -> str:
     """Render one complete, bounded execution guide for a CLI operation."""
 
     normalized_operation = operation.strip().casefold()
-    if normalized_operation not in GUIDANCE_OPERATIONS:
-        expected = ", ".join(GUIDANCE_OPERATIONS)
-        raise ValidationError(
-            f"Unknown guidance operation {operation!r}; expected one of: {expected}"
-        )
+    spec = operation_spec(normalized_operation)
     metadata = protocol_metadata()
     title = normalized_operation.replace("-", " ").title()
     return (
         f"# Agent Worklog Operation: {title}\n\n"
         f"Protocol v{metadata['version']} | SHA-256 `{metadata['sha256']}`\n\n"
-        f"{_operation_guidance_body(normalized_operation)}\n"
+        f"{_operation_guidance_body(spec.operation_id)}\n"
     )
 
 
 def _operation_guidance_body(operation: str) -> str:
-    if operation == "query":
+    if operation == "record.query":
         default_fields = ", ".join(DEFAULT_QUERY_FIELDS)
         return f"""## Query command
 
-Use `query` to browse a bounded result set. It is read-only. Search text is passed directly with `--text`; this command does not accept an input file.
+Use `record query` to browse a bounded result set. It is read-only. Search text is passed directly with `--text`; this command does not accept an input file.
 
-Run `agent-worklog query [filters] [--field <name> ...]`. Common example: `agent-worklog query --text "coverage gap" --limit 5 --field id --field title --field summary`.
+Run `agent-worklog record query [filters] [--field <name> ...]`. Common example: `agent-worklog record query --text "coverage gap" --limit 5 --field id --field title --field summary`.
 
-- Output: `--limit` 1-100 (default 10), `--offset` (default 0), `--max-chars`, and repeatable `--field`. Default fields: {default_fields}.
+- Output: `--limit` 1-{MAX_PAGE_SIZE} (default 10), opaque `--cursor`, and repeatable `--field`. Default fields: {default_fields}.
 - Supported fields: {query_fields_text()}.
 - Record filters: `--type`, `--status`, repeatable `--project`, `--project-match any|all`, `--project-role primary|related`, repeatable `--workstream`, `--workstream-match any|all`, and `--workstream-role primary|related`.
 - Metadata filters: repeatable `--facet`, `--facet-match any|all`, repeatable `--alias`, `--link-type`, `--link-role`, and `--link-target`.
 - Relationship filters: `--parent-record-id` or `--ancestor-record-id`; `--related-record-id` with optional `--relationship` and `--relationship-direction outgoing|incoming|either`.
 - Time filters: `--from`, `--to`, or `--day YYYY-MM-DD`; `--basis started|closed|updated` selects the timestamp. `--day` cannot be combined with `--from` or `--to`.
 
-Results include `count`, `has_more`, `next_offset`, `offset`, and `results`. Use `retrieve` only after selecting one record that needs a role-oriented detail view."""
-    if operation == "retrieve":
+Results use the common page envelope with `items`, `has_more`, and `next_cursor`. Use `record retrieve` only after selecting one record that needs a role-oriented detail view."""
+    if operation == "record.retrieve":
         return """## Retrieve command
 
-Use `retrieve` to resolve one record and return a bounded `summary`, `resume`, or `task` view. It is read-only. Use `query` instead when browsing several records.
+Use `record retrieve` to resolve one record and return a bounded `summary`, `resume`, or `task` view. It is read-only. Use `record query` instead when browsing several records.
 
-`--input` accepts a JSON object file path or `-` for JSON on stdin. It never accepts literal search text. Run `agent-worklog retrieve --input <file>` or pipe/pass this minimal object to `agent-worklog retrieve --input -`:
+`--input` accepts a JSON object file path or `-` for JSON on stdin. It never accepts literal search text. Run `agent-worklog record retrieve --input <file>` or pass this minimal object to `agent-worklog record retrieve --input -`:
 
 ```json
 {"hint":"coverage prompt comparison","view":"summary","max_events":10}
@@ -138,8 +132,130 @@ Use `retrieve` to resolve one record and return a bounded `summary`, `resume`, o
 - `view` is `summary` (default), `resume`, or `task`. `max_events` is 1-100 (default 10).
 - Send only selectors actually known. Prefer `record_id` when available.
 
-The result is `retrieved`, `needs_input` with bounded candidates, or `unresolved`; retrieval never creates, resumes, or changes a record."""
-    raise AssertionError(f"Unsupported guidance operation: {operation}")
+The result is `retrieved`, `ambiguous` with bounded candidates, or `unresolved`; retrieval never creates, resumes, or changes a record."""
+    if operation == "record.route-capture":
+        return """## Route capture command
+
+Use `agent-worklog record route-capture --input <path|->` with only selectors you know. It is read-only and returns `resume`, `create`, or bounded `needs_input`. Exact IDs never fall through. It never creates pending state or binds a session."""
+    if operation == "record.checkpoint":
+        return """## Checkpoint command
+
+Use `agent-worklog record checkpoint --input <path|-> --idempotency-key <key>`. The JSON input is a discriminated `create`, `update`, or `pending` checkpoint. Updates require the expected record revision. Project and workstream memberships are validated against the proposed final state. Reopening a completed work item or investigation requires an unchanged material scope, a reason, and interactive human confirmation."""
+    spec = operation_spec(operation)
+    effect_text = ", ".join(spec.effects)
+    input_text = (
+        "Pass structured JSON with `--input <path|->`."
+        if spec.input_format == "json"
+        else "Use the operation's named options; literal text never uses `--input`."
+    )
+    mutation_text = (
+        " This operation mutates state; use an idempotency key when its contract requires one."
+        if any(effect in {"CW", "SW", "EFW"} for effect in spec.effects)
+        else " This operation must not initialise, migrate, or mutate storage."
+    )
+    return f"""## {spec.operation_id} command
+
+{spec.summary} Run `agent-worklog {' '.join(spec.path)}`. Effects: `{effect_text}`; cardinality: `{spec.cardinality}`. {input_text}{mutation_text}
+
+Use `agent-worklog protocol contract {spec.operation_id}` only when the exact machine contract is needed."""
+
+
+def operation_contract(operation: str) -> dict[str, Any]:
+    """Return one versioned contract generated from the operation manifest."""
+
+    spec = operation_spec(operation.strip().casefold())
+    mutates_database = any(effect in {"CW", "SW"} for effect in spec.effects)
+    if spec.operation_id == "record.route-capture":
+        result_variants = ["resume", "create", "needs_input"]
+    elif spec.operation_id == "record.retrieve":
+        result_variants = ["retrieved", "ambiguous", "unresolved"]
+    elif spec.operation_id in {"project.resolve", "workstream.resolve"}:
+        result_variants = ["resolved", "needs_input", "unresolved"]
+    elif mutates_database:
+        result_variants = [
+            "created",
+            "updated",
+            "merged",
+            "applied",
+            "discarded",
+            "replayed",
+        ]
+    else:
+        result_variants = ["ok"]
+    return {
+        "protocol_version": AGENT_PROTOCOL_VERSION,
+        "operation": spec.operation_id,
+        "effects": list(spec.effects),
+        "cardinality": spec.cardinality,
+        "bounded": spec.bounded,
+        "input_format": spec.input_format,
+        "input_schema": operation_input_schema(
+            spec.operation_id, input_format=spec.input_format
+        ),
+        "result_variants": result_variants,
+        "success_envelope": {
+            "required": [
+                "protocol_version",
+                "operation",
+                "result",
+                "data",
+                "warnings",
+                "next_actions",
+            ]
+        },
+        "error_envelope": {
+            "required": ["code", "category", "message", "retryable", "details", "next_actions"],
+            "exit_categories": {
+                "internal": 1,
+                "validation": 2,
+                "authority": 3,
+                "not_found": 4,
+                "conflict": 5,
+                "locked": 6,
+                "integrity": 7,
+                "external_io": 8,
+            },
+        },
+        "page": (
+            {
+                "maximum_limit": MAX_PAGE_SIZE,
+                "continuation": "opaque cursor",
+                "required": [
+                    "items",
+                    "count",
+                    "limit",
+                    "has_more",
+                    "next_cursor",
+                    "truncated",
+                ],
+            }
+            if spec.bounded
+            else None
+        ),
+        "atomicity": "single transaction" if any(e in {"CW", "SW"} for e in spec.effects) else "none",
+        "idempotency": {
+            "guard": spec.retry_guard,
+            "same_intent": "replay prior result" if spec.retry_guard != "none" else "not applicable",
+            "different_intent": (
+                "conflict"
+                if spec.retry_guard in {"idempotency-key", "plan-digest"}
+                else "replacement refused"
+                if spec.retry_guard == "replacement-digest"
+                else "not applicable"
+            ),
+        },
+        "common_failures": [
+            "validation",
+            "authority",
+            "not_found",
+            "conflict",
+            "locked",
+            "integrity",
+            "external_io",
+        ],
+        "guidance_available": spec.guidance,
+        "contract_available": spec.contract,
+    }
 
 
 def _bounded_header(view: str) -> str:
@@ -183,19 +299,19 @@ Use this record for {_RECORD_TYPE_PURPOSES[record_type]}. Load this view once pe
 
 ## Route
 
-1. Resolve with only known selectors: `agent-worklog resolve --type {record_type}` plus any of `--record-id`, `--session-id`, `--external-reference`, `--alias`, `--cwd`, `--branch`, `--project`, `--parent-record-id`, or `--hint`.
-2. On `resume`, checkpoint the returned `record.id`. On `create`, create a {label}. On `needs_input`, ask the user when possible; otherwise checkpoint a pending capture with its reason and candidate IDs. Never merge automatically.
-3. Write once with `agent-worklog checkpoint --input -` and JSON on stdin. Add `--session-id`, `--agent`, and `--idempotency-key` when known or retryable.
+1. Route with only known selectors: `agent-worklog record route-capture --input -` and a small JSON object containing `record_type: "{record_type}"` plus known selectors.
+2. On `resume`, checkpoint the returned record ID. On `create`, create a {label}. On `needs_input`, ask the user when possible; otherwise create a `pending` checkpoint with its reason and candidate IDs. Never merge automatically.
+3. Write once with `agent-worklog record checkpoint --input - --idempotency-key <stable-key>` and JSON on stdin. Add `--session-id` and `--agent` when known.
 
 ## Checkpoint contract
 
-- Create: `record_type`, `title`, and `payload` are required. Set `record_type` to `{record_type}`. {required_fields} is required.
-- Update: `record_id` is required; send only changed envelope fields and either `payload_patch` or a complete `payload`.
+- Create: `action: "create"`, `record_type`, `title`, and `payload` are required. Set `record_type` to `{record_type}`. {required_fields} is required.
+- Update: `action: "update"`, `record_id`, and `expected_revision` are required; send only changed envelope fields and either `payload_patch` or a complete `payload`.
 - Optional payload fields: {optional_fields or 'none'}.
 - Status defaults to `{handler.default_status}`; allowed values: {statuses}.
 - Common envelope fields: `summary`, `status`, `started_at`, `events`, `links`, `relationships`, `facets`, and `aliases`.
-- Use `parent_record_id` only for true containment; load `guidance --view hierarchy` first. Load `--view projects` before project or workstream membership, and `--view delegation` before a delegation payload.
+- Use `parent_record_id` only for true containment; load `agent-worklog protocol guidance --view hierarchy` first. Load the `projects` view before project or workstream membership, and the `delegation` view before a delegation payload.
 - Batch material events as `{{"type": "outcome", "summary": "..."}}`. Use `correction_reason` when correcting prior information. Never record transcripts, secrets, or large tool output.
 
-If this bounded contract is insufficient for a genuinely unfamiliar field, inspect only `agent-worklog contract checkpoint --type {record_type}`.
+If this bounded contract is insufficient for a genuinely unfamiliar field, inspect only `agent-worklog protocol contract record.checkpoint`.
 """

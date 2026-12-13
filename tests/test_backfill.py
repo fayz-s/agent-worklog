@@ -20,20 +20,20 @@ from agent_worklog.backfill import (
     ImportResultInput,
     ProvenanceInput,
     ReviewDecisionInput,
-    STAGING_SCHEMA_VERSION,
     SourceConversationInput,
     checkpoint_content_fingerprint,
     checkpoint_fingerprint,
 )
-from agent_worklog.backfill_cli import backfill_app
-from agent_worklog.backfill_import import import_frozen_plan
+from agent_worklog.backfill_import import import_ready_plan
+from agent_worklog.cli import app
 from agent_worklog.database import connect
-from agent_worklog.errors import ConflictError, NotFoundError, ValidationError
+from agent_worklog.errors import ConflictError, IntegrityError, NotFoundError, ValidationError
 from agent_worklog.models import CheckpointInput
 from agent_worklog.project_models import ProjectRegistrationInput, WorkstreamRegistrationInput
 from agent_worklog.record_types import default_registry
 from agent_worklog.repository import SQLiteRepository
 from agent_worklog.service import WorklogService
+from tests.helpers import ConfirmingProvider
 
 
 def digest(text: str) -> str:
@@ -175,6 +175,8 @@ class BackfillStoreTest(unittest.TestCase):
         decisions = [
             ReviewDecisionInput(
                 group_id=row["group_id"],
+                expected_input_digest=row["input_digest"],
+                expected_state="pending",
                 action="relate",
                 reviewer="user",
                 rationale="Confirmed containment.",
@@ -200,11 +202,15 @@ class BackfillStoreTest(unittest.TestCase):
         row = self.store.list_review_rows(proposal_kind="semantic_duplicate")[0]
         valid = ReviewDecisionInput(
             group_id=row["group_id"],
+            expected_input_digest=row["input_digest"],
+            expected_state="pending",
             action="collapse_create",
             reviewer="user",
         )
         invalid = ReviewDecisionInput(
             group_id="SEMID-MISSING",
+            expected_input_digest=row["input_digest"],
+            expected_state="pending",
             action="collapse_create",
             reviewer="user",
         )
@@ -258,6 +264,8 @@ class BackfillStoreTest(unittest.TestCase):
         self.store.record_review(
             ReviewDecisionInput(
                 group_id=duplicate["group_id"],
+                expected_input_digest=duplicate["input_digest"],
+                expected_state="pending",
                 action="collapse_create",
                 reviewer="user",
             )
@@ -390,379 +398,37 @@ class BackfillStoreTest(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "secret material"):
             self.store.add_candidate(secret)
 
-    def test_migrates_v1_database_without_losing_existing_candidates(self) -> None:
-        legacy_database = Path(self.temporary.name) / "legacy-v1.sqlite3"
-        checkpoint = self.checkpoint()
-        checkpoint_json = json.dumps(
-            checkpoint.model_dump(mode="json", exclude_none=True),
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        identity_fingerprint = checkpoint_fingerprint(checkpoint)
-        connection = sqlite3.connect(legacy_database)
+    def test_legacy_staging_requires_copy_migration_without_mutation(self) -> None:
+        legacy = Path(self.temporary.name) / "legacy-v4.sqlite3"
+        connection = sqlite3.connect(legacy)
         try:
-            connection.executescript(
-                """
-                CREATE TABLE staging_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE source_conversations (
-                    source_key TEXT PRIMARY KEY,
-                    harness TEXT NOT NULL,
-                    conversation_id TEXT NOT NULL,
-                    source_path TEXT NOT NULL,
-                    started_at TEXT NOT NULL,
-                    updated_at TEXT,
-                    project_locator TEXT,
-                    title TEXT,
-                    content_digest TEXT NOT NULL,
-                    parser_version TEXT NOT NULL,
-                    batch_id TEXT NOT NULL,
-                    compressed INTEGER NOT NULL,
-                    archived INTEGER NOT NULL,
-                    parent_source_key TEXT,
-                    processing_status TEXT NOT NULL DEFAULT 'inventoried',
-                    no_material_reason TEXT,
-                    staged_at TEXT NOT NULL,
-                    UNIQUE(harness, conversation_id)
-                );
-                CREATE TABLE candidates (
-                    candidate_id TEXT PRIMARY KEY,
-                    source_key TEXT NOT NULL REFERENCES source_conversations(source_key),
-                    ordinal INTEGER NOT NULL,
-                    record_type TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    project_id TEXT,
-                    type_status TEXT NOT NULL,
-                    checkpoint_json TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    evidence_codes_json TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    staged_at TEXT NOT NULL,
-                    UNIQUE(source_key, ordinal)
-                );
-                CREATE TABLE candidate_provenance (
-                    candidate_id TEXT NOT NULL REFERENCES candidates(candidate_id),
-                    message_index INTEGER NOT NULL,
-                    occurred_at TEXT,
-                    message_digest TEXT NOT NULL,
-                    evidence_code TEXT NOT NULL,
-                    PRIMARY KEY(candidate_id, message_index, evidence_code)
-                );
-                CREATE TABLE canonical_fingerprints (
-                    record_id TEXT PRIMARY KEY,
-                    record_type TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    project_id TEXT,
-                    fingerprint TEXT NOT NULL
-                );
-                CREATE TABLE dedup_groups (
-                    group_id TEXT PRIMARY KEY,
-                    fingerprint TEXT NOT NULL UNIQUE,
-                    proposed_action TEXT NOT NULL,
-                    match_reason TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE dedup_members (
-                    group_id TEXT NOT NULL REFERENCES dedup_groups(group_id),
-                    member_kind TEXT NOT NULL,
-                    member_id TEXT NOT NULL,
-                    PRIMARY KEY(group_id, member_kind, member_id)
-                );
-                CREATE TABLE review_decisions (
-                    group_id TEXT PRIMARY KEY REFERENCES dedup_groups(group_id),
-                    action TEXT NOT NULL,
-                    rationale TEXT,
-                    reviewer TEXT NOT NULL,
-                    decided_at TEXT NOT NULL
-                );
-                CREATE TABLE import_results (
-                    import_key TEXT PRIMARY KEY,
-                    plan_digest TEXT NOT NULL,
-                    candidate_or_group_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    record_id TEXT,
-                    response_digest TEXT,
-                    error_code TEXT,
-                    imported_at TEXT NOT NULL
-                );
-                CREATE TABLE processing_errors (
-                    error_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    source_key TEXT REFERENCES source_conversations(source_key),
-                    error_code TEXT NOT NULL,
-                    occurred_at TEXT NOT NULL,
-                    UNIQUE(source_key, error_code)
-                );
-                """
+            connection.execute(
+                "CREATE TABLE staging_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
             connection.execute(
-                "INSERT INTO staging_metadata(key, value) VALUES ('schema_version', '1')"
-            )
-            connection.execute(
-                """
-                INSERT INTO source_conversations(
-                    source_key, harness, conversation_id, source_path, started_at, updated_at,
-                    project_locator, title, content_digest, parser_version, batch_id,
-                    compressed, archived, parent_source_key, processing_status,
-                    no_material_reason, staged_at
-                ) VALUES (?, 'codex', 'session-1', '/private/history/session-1.jsonl',
-                          '2026-01-01T00:00:00Z', '2026-01-01T01:00:00Z',
-                          'example-project', 'Synthetic conversation 1', ?, 'codex-v1',
-                          'C1', 0, 0, NULL, 'candidates_staged', NULL,
-                          '2026-01-01T02:00:00Z')
-                """,
-                ("codex:session-1", digest("source-1")),
-            )
-            connection.execute(
-                """
-                INSERT INTO candidates(
-                    candidate_id, source_key, ordinal, record_type, title, summary,
-                    project_id, type_status, checkpoint_json, confidence,
-                    evidence_codes_json, fingerprint, staged_at
-                ) VALUES ('CAND-LEGACY', 'codex:session-1', 1, 'investigation',
-                          'Investigate retries', 'A concise synthetic summary',
-                          'example-project', 'concluded', ?, 0.9,
-                          '["explicit_conclusion"]', ?, '2026-01-01T02:00:00Z')
-                """,
-                (checkpoint_json, identity_fingerprint),
-            )
-            connection.execute(
-                """
-                INSERT INTO candidate_provenance(
-                    candidate_id, message_index, occurred_at, message_digest, evidence_code
-                ) VALUES ('CAND-LEGACY', 3, '2026-01-01T01:00:00Z', ?,
-                          'explicit_conclusion')
-                """,
-                (digest("message-3"),),
+                "INSERT INTO staging_metadata(key, value) VALUES ('schema_version', '4')"
             )
             connection.commit()
         finally:
             connection.close()
+        legacy.chmod(0o600)
+        before = legacy.read_bytes()
 
-        with BackfillStore(legacy_database) as migrated:
-            self.assertEqual(1, migrated.counts()["candidates"])
-            self.assertEqual(
-                "candidates_staged",
-                migrated.get_source("codex:session-1")["processing_status"],
-            )
+        with self.assertRaisesRegex(IntegrityError, "explicit copy migration"):
+            BackfillStore(legacy)
 
-        connection = sqlite3.connect(legacy_database)
-        try:
-            schema_version = connection.execute(
-                "SELECT value FROM staging_metadata WHERE key = 'schema_version'"
-            ).fetchone()[0]
-            columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(candidates)")
-            }
-            row = connection.execute(
-                "SELECT candidate_id, fingerprint, content_fingerprint FROM candidates"
-            ).fetchone()
-            provenance_count = connection.execute(
-                "SELECT COUNT(*) FROM candidate_provenance WHERE candidate_id = 'CAND-LEGACY'"
-            ).fetchone()[0]
-        finally:
-            connection.close()
-
-        self.assertEqual(str(STAGING_SCHEMA_VERSION), schema_version)
-        self.assertIn("content_fingerprint", columns)
-        self.assertEqual("CAND-LEGACY", row[0])
-        self.assertEqual(identity_fingerprint, row[1])
-        self.assertRegex(row[2], r"^[0-9a-f]{64}$")
-        self.assertEqual(1, provenance_count)
-
-    def test_migrates_v2_fingerprint_contract_and_invalidates_proposals(self) -> None:
-        v2_database = Path(self.temporary.name) / "legacy-v2.sqlite3"
-        checkpoint = self.checkpoint(
-            record_type="decision",
-            payload={
-                "decision": "Keep tuning on the command line.",
-                "rationale": "One configuration surface is sufficient.",
-                "decision_authority": "Agent recommendation",
-                "decided_at": "2026-01-01T10:00:00Z",
-            },
-        )
-        with BackfillStore(v2_database) as v2_store:
-            for number in (1, 2):
-                v2_store.upsert_source(self.source(number))
-                v2_store.add_candidate(
-                    self.candidate(
-                        f"codex:session-{number}",
-                        checkpoint=checkpoint,
-                        message_index=number,
-                    )
-                )
-            v2_store.replace_existing_records([])
-            self.assertEqual(1, v2_store.build_dedup_proposals()["exact_count"])
-
-        old_fingerprint = digest("v2-timestamp-sensitive-content")
-        connection = sqlite3.connect(v2_database)
-        try:
-            connection.execute(
-                "UPDATE staging_metadata SET value = '2' WHERE key = 'schema_version'"
-            )
-            connection.execute(
-                "UPDATE candidates SET content_fingerprint = ?", (old_fingerprint,)
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-        with BackfillStore(v2_database) as migrated:
-            self.assertEqual(0, migrated.counts()["dedup_groups"])
-            self.assertFalse(migrated.proposal_status()["built"])
-
-        connection = sqlite3.connect(v2_database)
-        try:
-            schema_version = connection.execute(
-                "SELECT value FROM staging_metadata WHERE key = 'schema_version'"
-            ).fetchone()[0]
-            fingerprints = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT content_fingerprint FROM candidates"
-                )
-            }
-        finally:
-            connection.close()
-
-        self.assertEqual(str(STAGING_SCHEMA_VERSION), schema_version)
-        self.assertEqual({checkpoint_content_fingerprint(checkpoint)}, fingerprints)
-
-    def test_migrates_v4_membership_fingerprints_and_invalidates_dedup_state(self) -> None:
-        v4_database = Path(self.temporary.name) / "legacy-v4.sqlite3"
-        checkpoint = CheckpointInput(
-            record_type="investigation",
-            title="Scoped investigation",
-            summary="A registered-scope investigation",
-            project_memberships=[
-                {"project_id": "alpha-project", "role": "primary"},
-                {"project_id": "shared-platform", "role": "related"},
-            ],
-            workstream_memberships=[
-                {"workstream_id": "retry-stream", "role": "primary"}
-            ],
-            status="concluded",
-            payload={"question": "Why do retries fail?", "conclusion": "The limit is too low."},
-        )
-        changed = checkpoint.model_copy(
-            update={
-                "summary": "A second content variant",
-                "payload": {
-                    "question": "Why do retries fail?",
-                    "conclusion": "The delay is too short.",
-                },
-            }
-        )
-        with BackfillStore(v4_database) as store:
-            store.upsert_source(self.source(1))
-            store.upsert_source(self.source(2))
-            store.add_candidate(self.candidate("codex:session-1", checkpoint=checkpoint))
-            store.add_candidate(self.candidate("codex:session-2", checkpoint=changed))
-            store.replace_existing_records(
-                [
-                    ExistingRecordInput(
-                        record_id="INV-SCOPED",
-                        record_type="investigation",
-                        title=checkpoint.title or "Scoped investigation",
-                        summary=checkpoint.summary or "",
-                        project_id="alpha-project",
-                        workstream_id="retry-stream",
-                        type_status="concluded",
-                        checkpoint_json=checkpoint.model_dump(mode="json", exclude_none=True),
-                        fingerprint=checkpoint_fingerprint(checkpoint),
-                        content_fingerprint=checkpoint_content_fingerprint(checkpoint),
-                    )
-                ]
-            )
-            store.build_dedup_proposals()
-            review = store.list_review_rows(proposal_kind="semantic_duplicate")[0]
-            store.record_review(
-                ReviewDecisionInput(
-                    group_id=review["group_id"],
-                    action="create_separately",
-                    reviewer="user",
-                )
-            )
-
-        stale_identity = digest("v4-identity-without-memberships")
-        stale_content = digest("v4-content-without-memberships")
-        connection = sqlite3.connect(v4_database)
-        try:
-            connection.execute(
-                "UPDATE staging_metadata SET value = '4' WHERE key = 'schema_version'"
-            )
-            connection.execute(
-                "UPDATE candidates SET fingerprint = ?, content_fingerprint = ?",
-                (stale_identity, stale_content),
-            )
-            connection.execute(
-                "UPDATE canonical_fingerprints SET fingerprint = ?, content_fingerprint = ?",
-                (stale_identity, stale_content),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-        with BackfillStore(v4_database) as migrated:
-            self.assertEqual(0, migrated.counts()["dedup_groups"])
-            self.assertFalse(migrated.proposal_status()["built"])
-            self.assertTrue(migrated.canonical_snapshot_status()["fresh"])
-
-        connection = sqlite3.connect(v4_database)
-        try:
-            schema_version = connection.execute(
-                "SELECT value FROM staging_metadata WHERE key = 'schema_version'"
-            ).fetchone()[0]
-            candidate_fingerprints = connection.execute(
-                "SELECT fingerprint, content_fingerprint FROM candidates ORDER BY candidate_id"
-            ).fetchall()
-            canonical_fingerprints = connection.execute(
-                "SELECT fingerprint, content_fingerprint FROM canonical_fingerprints"
-            ).fetchone()
-            review_count = connection.execute("SELECT COUNT(*) FROM review_decisions").fetchone()[0]
-        finally:
-            connection.close()
-
-        self.assertEqual(str(STAGING_SCHEMA_VERSION), schema_version)
-        self.assertEqual(
-            {
-                (checkpoint_fingerprint(checkpoint), checkpoint_content_fingerprint(checkpoint)),
-                (checkpoint_fingerprint(changed), checkpoint_content_fingerprint(changed)),
-            },
-            set(candidate_fingerprints),
-        )
-        self.assertEqual(
-            (checkpoint_fingerprint(checkpoint), checkpoint_content_fingerprint(checkpoint)),
-            canonical_fingerprints,
-        )
-        self.assertEqual(0, review_count)
-
-    def test_rejects_migrating_a_frozen_v4_plan(self) -> None:
-        v4_database = Path(self.temporary.name) / "frozen-v4.sqlite3"
-        with BackfillStore(v4_database):
-            pass
-        connection = sqlite3.connect(v4_database)
-        try:
-            connection.execute(
-                "UPDATE staging_metadata SET value = '4' WHERE key = 'schema_version'"
-            )
-            connection.executemany(
-                "INSERT OR REPLACE INTO staging_metadata(key, value) VALUES (?, ?)",
-                (("plan_digest", digest("frozen-plan")), ("frozen_at", "2026-01-01T00:00:00Z")),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-        with self.assertRaisesRegex(ConflictError, "frozen v4"):
-            BackfillStore(v4_database)
+        self.assertEqual(before, legacy.read_bytes())
 
     def test_snapshot_existing_includes_registered_memberships(self) -> None:
         canonical_database = Path(self.temporary.name) / "canonical.sqlite3"
         staging_database = Path(self.temporary.name) / "snapshot.sqlite3"
         connection = connect(canonical_database)
         try:
-            service = WorklogService(SQLiteRepository(connection), device_id="device-test")
+            service = WorklogService(
+                SQLiteRepository(connection),
+                device_id="device-test",
+                confirmation_provider=ConfirmingProvider(),
+            )
             for project_id in ("alpha-project", "shared-platform"):
                 service.register_project(
                     ProjectRegistrationInput(
@@ -817,13 +483,16 @@ class BackfillStoreTest(unittest.TestCase):
             connection.close()
 
         result = CliRunner().invoke(
-            backfill_app,
+            app,
             [
+                "--database",
+                str(canonical_database),
+                "backfill",
                 "snapshot-existing",
                 "--staging",
                 str(staging_database),
-                "--database",
-                str(canonical_database),
+                "--idempotency-key",
+                "snapshot-existing-test",
             ],
         )
         self.assertEqual(0, result.exit_code, result.output)
@@ -857,7 +526,12 @@ class BackfillStoreTest(unittest.TestCase):
     def test_records_no_material_or_processing_error(self) -> None:
         self.store.upsert_source(self.source(1))
         self.store.upsert_source(self.source(2))
-        self.store.record_no_material("codex:session-1", "routine_question")
+        self.store.record_no_material(
+            "codex:session-1",
+            "The conversation contains no durable work outcome.",
+            reviewer="test-user",
+            expected_status="inventoried",
+        )
         self.store.record_processing_error("codex:session-2", "unsupported_event_shape")
         self.assertEqual(1, self.store.counts()["processing_errors"])
         self.assertEqual(
@@ -887,7 +561,7 @@ class BackfillStoreTest(unittest.TestCase):
         connection.row_factory = sqlite3.Row
         try:
             group = connection.execute(
-                "SELECT group_id, proposed_action, proposal_kind, requires_review "
+                "SELECT group_id, proposed_action, proposal_kind, requires_review, input_digest "
                 "FROM dedup_groups"
             ).fetchone()
             members = {
@@ -907,6 +581,8 @@ class BackfillStoreTest(unittest.TestCase):
             self.store.record_review(
                 ReviewDecisionInput(
                     group_id=group["group_id"],
+                    expected_input_digest=group["input_digest"],
+                    expected_state="pending",
                     action="attach_existing",
                     reviewer="user",
                     rationale="Exact validated fingerprint",
@@ -1333,13 +1009,15 @@ class BackfillStoreTest(unittest.TestCase):
         self.store.replace_existing_records([])
         self.store.build_dedup_proposals()
 
-        with self.assertRaisesRegex(ValidationError, "1..10"):
-            self.store.list_review_rows(limit=11)
+        with self.assertRaisesRegex(ValidationError, "1..100"):
+            self.store.list_review_rows(limit=101)
         rows = self.store.list_review_rows()
         self.assertEqual(1, len(rows))
         self.store.record_review(
             ReviewDecisionInput(
                 group_id=rows[0]["group_id"],
+                expected_input_digest=rows[0]["input_digest"],
+                expected_state="pending",
                 action="create_separately",
                 reviewer="user",
                 rationale="The conclusions materially differ.",
@@ -1352,6 +1030,8 @@ class BackfillStoreTest(unittest.TestCase):
         self.store.record_review(
             ReviewDecisionInput(
                 group_id=rows[0]["group_id"],
+                expected_input_digest=rows[0]["input_digest"],
+                expected_state="decided",
                 action="needs_more",
                 reviewer="user",
                 rationale="Check the underlying retry evidence.",
@@ -1382,76 +1062,40 @@ class BackfillStoreTest(unittest.TestCase):
         self.store.build_dedup_proposals()
         self.assertTrue(self.store.proposal_status()["fresh"])
 
-    def test_freeze_rejects_unprocessed_and_error_sources(self) -> None:
+    def test_plan_status_reports_unfinished_error_and_snapshot_blockers(self) -> None:
         self.store.upsert_source(self.source(1))
-        self.store.replace_existing_records([])
-        self.store.build_dedup_proposals()
-        with self.assertRaisesRegex(ConflictError, "unfinished"):
-            self.store.freeze_plan()
+        status = self.store.plan_status()
+        self.assertFalse(status["ready"])
+        self.assertIn("unfinished_sources", {item["code"] for item in status["blockers"]})
+        self.assertIn("canonical_snapshot_missing", {item["code"] for item in status["blockers"]})
 
         self.store.record_processing_error("codex:session-1", "synthetic_parser_failure")
-        with self.assertRaises(ConflictError):
-            self.store.freeze_plan()
+        status = self.store.plan_status()
+        self.assertIn("processing_errors", {item["code"] for item in status["blockers"]})
 
-    def test_freeze_rejects_missing_snapshot_and_stale_proposals(self) -> None:
+    def test_plan_digest_is_invalidated_by_changed_dependencies(self) -> None:
         self.store.upsert_source(self.source(1))
         self.store.add_candidate(self.candidate("codex:session-1"))
-        with self.assertRaisesRegex(ConflictError, "canonical snapshot"):
-            self.store.freeze_plan()
-
         self.store.replace_existing_records([])
         self.store.build_dedup_proposals()
+        ready = self.store.plan_status()
+        self.assertTrue(ready["ready"])
+        approved_digest = ready["plan_digest"]
+
         connection = sqlite3.connect(self.database)
         try:
             connection.execute(
-                "UPDATE candidates SET content_fingerprint = ?",
-                (digest("changed-after-proposal-build"),),
+                "UPDATE candidate_provenance SET message_digest = ?",
+                (digest("changed-after-review"),),
             )
             connection.commit()
         finally:
             connection.close()
-        with self.assertRaisesRegex(ConflictError, "stale"):
-            self.store.freeze_plan()
+        self.assertNotEqual(approved_digest, self.store.plan_status()["plan_digest"])
+        with self.assertRaisesRegex(ConflictError, "no longer matches"):
+            self.store.ready_plan(approved_digest)
 
-    def test_freeze_rejects_unresolved_uncertain_and_needs_more_reviews(self) -> None:
-        self.store.upsert_source(self.source(1))
-        self.store.upsert_source(self.source(2))
-        first = self.checkpoint(
-            title="Investigate retry failures",
-            summary="Retry failures occur during queued scans.",
-            payload={
-                "question": "Why do queued scan retries fail?",
-                "conclusion": "The retry limit is too low.",
-            },
-        )
-        second = self.checkpoint(
-            title="Investigate retry failures",
-            summary="Retry failures occur during queued scans.",
-            payload={
-                "question": "Why do queued scan retries fail?",
-                "conclusion": "The retry delay is too short.",
-            },
-        )
-        self.store.add_candidate(self.candidate("codex:session-1", checkpoint=first))
-        self.store.add_candidate(self.candidate("codex:session-2", checkpoint=second))
-        self.store.replace_existing_records([])
-        self.store.build_dedup_proposals()
-
-        with self.assertRaisesRegex(ConflictError, "uncertain proposal"):
-            self.store.freeze_plan()
-        row = self.store.list_review_rows()[0]
-        self.store.record_review(
-            ReviewDecisionInput(
-                group_id=row["group_id"],
-                action="needs_more",
-                reviewer="user",
-                rationale="Inspect the synthetic evidence before deciding.",
-            )
-        )
-        with self.assertRaisesRegex(ConflictError, "uncertain proposal"):
-            self.store.freeze_plan()
-
-    def test_frozen_plan_includes_provenance_and_standalone_actions_and_detects_tampering(
+    def test_ready_plan_includes_provenance_and_standalone_actions_and_detects_tampering(
         self,
     ) -> None:
         self.store.upsert_source(self.source(1))
@@ -1468,9 +1112,10 @@ class BackfillStoreTest(unittest.TestCase):
         self.assertEqual("explicit_conclusion", plan["candidate_provenance"][0]["evidence_code"])
         self.assertEqual(digest("message-3"), plan["candidate_provenance"][0]["message_digest"])
 
-        frozen = self.store.freeze_plan()
-        self.assertRegex(frozen, r"^[0-9a-f]{64}$")
-        self.assertEqual(frozen, self.store.freeze_plan())
+        plan_digest = self.store.plan_status()["plan_digest"]
+        self.assertRegex(plan_digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(plan_digest, self.store.plan_status()["plan_digest"])
+        self.assertEqual(plan_digest, digest(json.dumps(self.store.ready_plan(plan_digest), sort_keys=True, separators=(",", ":"))))
 
         connection = sqlite3.connect(self.database)
         try:
@@ -1481,20 +1126,16 @@ class BackfillStoreTest(unittest.TestCase):
             connection.commit()
         finally:
             connection.close()
-        with self.assertRaisesRegex(ConflictError, "changed unexpectedly"):
-            self.store.freeze_plan()
+        with self.assertRaisesRegex(ConflictError, "no longer matches"):
+            self.store.ready_plan(plan_digest)
 
-    def test_freezes_plan_and_tracks_idempotent_import_results(self) -> None:
+    def test_ready_plan_tracks_idempotent_import_results_without_freezing_staging(self) -> None:
         self.store.upsert_source(self.source(1))
         self.store.add_candidate(self.candidate("codex:session-1"))
         self.store.replace_existing_records([])
         self.store.build_dedup_proposals()
-        plan_digest = self.store.freeze_plan()
+        plan_digest = self.store.plan_status()["plan_digest"]
         self.assertEqual(64, len(plan_digest))
-        self.assertEqual(plan_digest, self.store.freeze_plan())
-
-        with self.assertRaises(ConflictError):
-            self.store.upsert_source(self.source(2))
 
         result = ImportResultInput(
             import_key="import:CAND-1",
@@ -1511,12 +1152,15 @@ class BackfillStoreTest(unittest.TestCase):
         with self.assertRaises(ConflictError):
             self.store.record_import_result(result.model_copy(update={"status": "failed"}))
 
-    def test_imports_frozen_plan_atomically_and_reconciles_idempotent_retry(self) -> None:
+        self.store.upsert_source(self.source(2))
+        self.assertFalse(self.store.plan_status()["ready"])
+
+    def test_imports_ready_plan_atomically_and_reconciles_idempotent_retry(self) -> None:
         self.store.upsert_source(self.source(1))
         self.store.add_candidate(self.candidate("codex:session-1"))
         self.store.replace_existing_records([])
         self.store.build_dedup_proposals()
-        plan_digest = self.store.freeze_plan()
+        plan_digest = self.store.plan_status()["plan_digest"]
         canonical = Path(self.temporary.name) / "canonical.sqlite3"
         isolated_state = Path(self.temporary.name) / "state"
         isolated_config = Path(self.temporary.name) / "config"
@@ -1527,19 +1171,23 @@ class BackfillStoreTest(unittest.TestCase):
                 "XDG_CONFIG_HOME": str(isolated_config),
             },
         ):
-            imported = import_frozen_plan(
+            imported = import_ready_plan(
                 self.database,
                 canonical,
                 approved_plan_digest=plan_digest,
                 agent="test-agent",
                 session_id="test-session",
+                confirmation_provider=ConfirmingProvider(),
+                reason="Import the reviewed test plan",
             )
-            repeated = import_frozen_plan(
+            repeated = import_ready_plan(
                 self.database,
                 canonical,
                 approved_plan_digest=plan_digest,
                 agent="test-agent",
                 session_id="test-session",
+                confirmation_provider=ConfirmingProvider(),
+                reason="Retry the exact reviewed test plan",
             )
         self.assertEqual("imported", imported["result"])
         self.assertEqual("already_imported", repeated["result"])
@@ -1580,7 +1228,7 @@ class BackfillStoreTest(unittest.TestCase):
         )
         self.store.replace_existing_records([])
         self.store.build_dedup_proposals()
-        plan_digest = self.store.freeze_plan()
+        plan_digest = self.store.plan_status()["plan_digest"]
         canonical = Path(self.temporary.name) / "rollback.sqlite3"
         with mock.patch.dict(
             "os.environ",
@@ -1590,12 +1238,14 @@ class BackfillStoreTest(unittest.TestCase):
             },
         ):
             with self.assertRaisesRegex(ValidationError, "not registered"):
-                import_frozen_plan(
+                import_ready_plan(
                     self.database,
                     canonical,
                     approved_plan_digest=plan_digest,
                     agent="test-agent",
                     session_id="test-session",
+                    confirmation_provider=ConfirmingProvider(),
+                    reason="Exercise atomic rollback",
                 )
         connection = connect(canonical)
         try:

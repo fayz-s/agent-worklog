@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +21,7 @@ from agent_worklog.project_models import (
 )
 from agent_worklog.repository import SQLiteRepository
 from agent_worklog.service import WorklogService
+from tests.helpers import ConfirmingProvider
 
 
 class RetrievalOrganisationTest(unittest.TestCase):
@@ -34,6 +34,7 @@ class RetrievalOrganisationTest(unittest.TestCase):
             self.repository,
             device_id="device-test",
             max_tree_nodes=10,
+            confirmation_provider=ConfirmingProvider(),
         )
         self.service.register_project(
             ProjectRegistrationInput(
@@ -76,6 +77,9 @@ class RetrievalOrganisationTest(unittest.TestCase):
         )
 
     def checkpoint(self, value: dict, *, session_id: str = "write-session") -> dict:
+        value = dict(value)
+        if value.get("record_id") and "expected_revision" not in value:
+            value["expected_revision"] = self.service.current_record_revision(value["record_id"])
         return self.service.checkpoint(
             CheckpointInput.model_validate(value),
             idempotency_key=None,
@@ -171,22 +175,23 @@ class RetrievalOrganisationTest(unittest.TestCase):
                     self.checkpoint(value)
                 self.assertNotIn("placeholder-value", str(caught.exception))
 
-    def test_delegation_contract_collections_and_serialized_result_are_bounded(self) -> None:
+    def test_delegation_contract_rejects_blank_items_without_model_writing_limits(self) -> None:
         base = {
             "task_id": "bounded-contract",
             "delegated_by": "parent-agent",
             "assigned_to": "child-agent",
         }
-        invalid_updates = (
-            {"acceptance_conditions": [""]},
-            {"owned_resources": ["x" * 4001]},
-            {"dependency_ids": [f"dependency-{index}" for index in range(101)]},
-            {"expected_result_contract": {"result": "x" * 20_001}},
+        with self.assertRaises(ValueError):
+            DelegationInput.model_validate({**base, "acceptance_conditions": [""]})
+        large = DelegationInput.model_validate(
+            {
+                **base,
+                "owned_resources": ["x" * 4001],
+                "dependency_ids": [f"dependency-{index}" for index in range(101)],
+                "expected_result_contract": {"result": "x" * 20_001},
+            }
         )
-        for update in invalid_updates:
-            with self.subTest(field=next(iter(update))):
-                with self.assertRaises(ValueError):
-                    DelegationInput.model_validate({**base, **update})
+        self.assertEqual(101, len(large.dependency_ids))
 
     def test_workstream_registration_inheritance_replacement_and_filtering(self) -> None:
         detail = self.service.get_workstream("stream-alpha")
@@ -200,6 +205,7 @@ class RetrievalOrganisationTest(unittest.TestCase):
 
         parent = self.work_item(
             "Parent delivery",
+            project_memberships=[{"project_id": "alpha-project", "role": "primary"}],
             workstream_memberships=[
                 {"workstream_id": "stream-alpha", "role": "primary"}
             ],
@@ -532,7 +538,7 @@ class RetrievalOrganisationTest(unittest.TestCase):
             self.connection.execute("SELECT COUNT(*) FROM changes").fetchone()[0],
         )
 
-    def test_query_pagination_and_character_budget_are_bounded(self) -> None:
+    def test_query_pagination_preserves_record_content(self) -> None:
         for index in range(4):
             self.work_item(
                 f"Paged record {index}",
@@ -557,32 +563,15 @@ class RetrievalOrganisationTest(unittest.TestCase):
         self.assertEqual(set(), set(self.ids(first)) & set(self.ids(second)))
         self.assertEqual(4, len(set(self.ids(first) + self.ids(second))))
 
-        budgeted = self.service.query(
+        full = self.service.query(
             QueryInput(
                 facets=["pagination"],
                 fields=["id", "summary"],
                 limit=4,
-                max_chars=650,
             )
         )
-        encoded = json.dumps(
-            budgeted, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        )
-        self.assertTrue(budgeted["budget"]["truncated"])
-        self.assertGreater(budgeted["budget"]["omitted_items"], 0)
-        self.assertLessEqual(len(encoded), 650)
-        self.assertEqual(len(encoded), budgeted["budget"]["used_chars"])
-        self.assertGreater(budgeted["next_offset"], budgeted["offset"])
-
-        with self.assertRaisesRegex(ValidationError, "max_chars is too small"):
-            self.service.query(
-                QueryInput(
-                    facets=["pagination"],
-                    fields=["id", "summary"],
-                    limit=4,
-                    max_chars=1,
-                )
-            )
+        self.assertEqual(4, full["count"])
+        self.assertTrue(all(len(item["summary"]) > 350 for item in full["results"]))
 
     def test_relationship_graph_respects_type_depth_and_node_bounds(self) -> None:
         root = self.work_item("Graph root")
@@ -700,54 +689,31 @@ class RetrievalOrganisationTest(unittest.TestCase):
             first["changes"][0]["change_id"], second["changes"][0]["change_id"]
         )
 
-        budgeted = self.service.changes(
-            ChangesInput(
-                entity_types=["record"],
-                entity_ids=[target_id],
-                limit=100,
-                max_chars=700,
-            )
-        )
-        encoded = json.dumps(
-            budgeted, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        )
-        self.assertTrue(budgeted["budget"]["truncated"])
-        self.assertGreaterEqual(budgeted["count"], 1)
-        self.assertIsNotNone(budgeted["next_cursor"])
-        self.assertEqual(len(encoded), budgeted["budget"]["used_chars"])
-        self.assertLessEqual(len(encoded), 700)
-        next_page = self.service.changes(
-            ChangesInput(
-                after_time=budgeted["next_cursor"]["after_time"],
-                after_change_id=budgeted["next_cursor"]["after_change_id"],
-                entity_types=["record"],
-                entity_ids=[target_id],
-                limit=100,
-            )
-        )
-        self.assertGreaterEqual(next_page["count"], 1)
-        self.assertNotEqual(
-            budgeted["changes"][-1]["change_id"],
-            next_page["changes"][0]["change_id"],
-        )
-
     def test_portfolio_groups_status_and_bounds_attention(self) -> None:
         memberships = [{"workstream_id": "stream-alpha", "role": "primary"}]
-        self.work_item("Active portfolio item", workstream_memberships=memberships)
+        projects = [{"project_id": "alpha-project", "role": "primary"}]
+        self.work_item(
+            "Active portfolio item",
+            project_memberships=projects,
+            workstream_memberships=memberships,
+        )
         blocked = self.work_item(
             "Blocked portfolio item",
             status="blocked",
+            project_memberships=projects,
             workstream_memberships=memberships,
         )
         self.work_item(
             "Completed portfolio item",
             status="completed",
+            project_memberships=projects,
             workstream_memberships=memberships,
         )
         self.checkpoint(
             {
                 "record_type": "work-item",
                 "payload": {"objective": "Pending portfolio item"},
+                "project_memberships": projects,
                 "workstream_memberships": memberships,
                 "pending": True,
                 "pending_reason": "Awaiting an unambiguous target",

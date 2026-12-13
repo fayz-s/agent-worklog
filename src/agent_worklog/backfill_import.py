@@ -1,4 +1,4 @@
-"""Atomic, resumable importer for explicitly approved frozen backfill plans."""
+"""Atomic, idempotent importer for one explicitly confirmed ready plan."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any, Iterable
 from .backfill import BackfillStore, ImportResultInput
 from .backfill_snapshot import collect_existing_records
 from .database import connect
+from .confirmation import ActionPreview, ConfirmationProvider, require_confirmation
 from .errors import ConflictError, ValidationError
 from .models import CheckpointInput
 from .paths import load_or_create_device_id, resolve_paths
@@ -38,26 +39,45 @@ class _UnionFind:
         self._parent[second] = first
 
 
-def import_frozen_plan(
+def import_ready_plan(
     staging: Path,
     database: Path,
     *,
     approved_plan_digest: str,
     agent: str | None,
     session_id: str | None,
+    confirmation_provider: ConfirmationProvider,
+    reason: str,
 ) -> dict[str, Any]:
-    """Import one exact frozen plan, with one atomic transaction in the live database."""
+    """Import one exact ready plan with one atomic canonical transaction."""
 
     if staging.resolve() == database.resolve():
         raise ValidationError("Backfill staging and live Worklog databases must be separate")
-    with BackfillStore(staging) as store:
-        plan = store.frozen_plan(approved_plan_digest)
+    with BackfillStore(staging, read_only=True) as store:
+        plan = store.ready_plan(approved_plan_digest)
+    require_confirmation(
+        confirmation_provider,
+        ActionPreview(
+            action="import backfill plan",
+            subject=approved_plan_digest,
+            consequences=(
+                f"Imports {len(plan['candidates'])} staged candidate(s) into canonical storage.",
+                "The canonical import is all-or-nothing and journalled.",
+                "Any changed staging content invalidates this confirmation.",
+            ),
+            reason=reason,
+        ),
+    )
+    with BackfillStore(staging, read_only=True) as store:
+        plan = store.ready_plan(approved_plan_digest)
 
     connection = connect(database)
     repository = SQLiteRepository(connection)
     completion_key = f"backfill-plan:{approved_plan_digest}"
     try:
-        completed = repository.get_idempotent_response(completion_key)
+        completed = repository.get_idempotent_response(
+            completion_key, approved_plan_digest
+        )
         if completed is None:
             current_records, current_max_depth = collect_existing_records(repository)
             _validate_canonical_snapshot(plan, current_records, current_max_depth)
@@ -83,7 +103,9 @@ def import_frozen_plan(
                     "plan_digest": approved_plan_digest,
                     "results": [result.model_dump(mode="json") for result in results],
                 }
-                repository.save_idempotent_response(completion_key, completed, utc_now())
+                repository.save_idempotent_response(
+                    completion_key, completed, utc_now(), approved_plan_digest
+                )
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -109,7 +131,6 @@ def import_frozen_plan(
         "result_count": len(results),
         "status_counts": dict(sorted(counts.items())),
     }
-
 
 def _validate_canonical_snapshot(
     plan: dict[str, Any],
@@ -180,7 +201,7 @@ def _execute_plan(
             else reviews.get(group_id)
         )
         if action is None or action == "needs_more":
-            raise ConflictError(f"Frozen duplicate proposal is unresolved: {group_id}")
+            raise ConflictError(f"Reviewed duplicate proposal is unresolved: {group_id}")
         candidate_ids = sorted(
             member_id for kind, member_id in members[group_id] if kind == "candidate"
         )
@@ -226,7 +247,7 @@ def _execute_plan(
             continue
         action = reviews.get(group_id)
         if action is None or action == "needs_more":
-            raise ConflictError(f"Frozen relationship proposal is unresolved: {group_id}")
+            raise ConflictError(f"Reviewed relationship proposal is unresolved: {group_id}")
         relationship_groups.append((group_id, group, action))
         if group["proposal_kind"] != "hierarchy" or action != "relate":
             continue
@@ -343,7 +364,9 @@ def _execute_plan(
         else:
             response = service.checkpoint(
                 CheckpointInput(
+                    action="update",
                     record_id=source,
+                    expected_revision=service.current_record_revision(source),
                     relationships=[
                         {
                             "relationship": group["relationship"],

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import unicodedata
 from pathlib import Path
 
-from .errors import WorklogError
+from .errors import AuthorityError, IntegrityError, LockedError, WorklogError
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 MIGRATION_1 = """
@@ -358,6 +360,19 @@ ON workstream_proposals(status, created_at);
 """
 
 
+MIGRATION_6 = """
+CREATE TABLE IF NOT EXISTS workstream_projects (
+    workstream_id TEXT NOT NULL REFERENCES workstreams(id),
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    added_at TEXT NOT NULL,
+    PRIMARY KEY(workstream_id, project_id)
+);
+
+CREATE INDEX IF NOT EXISTS workstream_projects_project_workstream
+ON workstream_projects(project_id, workstream_id);
+"""
+
+
 PROJECT_COLUMN_ADDITIONS = {
     "summary": "TEXT NOT NULL DEFAULT ''",
     "status": "TEXT NOT NULL DEFAULT 'active'",
@@ -392,6 +407,46 @@ WORKSTREAM_COLUMN_ADDITIONS = {
 
 TAG_COLUMN_ADDITIONS = {
     "normalized_name": "TEXT",
+}
+
+PROJECT_V6_COLUMN_ADDITIONS = {
+    "revision": "INTEGER NOT NULL DEFAULT 1",
+}
+
+WORKSTREAM_V6_COLUMN_ADDITIONS = {
+    "revision": "INTEGER NOT NULL DEFAULT 1",
+}
+
+PROJECT_PROPOSAL_V6_COLUMN_ADDITIONS = {
+    "revision": "INTEGER NOT NULL DEFAULT 1",
+    "content_digest": "TEXT",
+    "decision_reason": "TEXT",
+}
+
+WORKSTREAM_PROPOSAL_V6_COLUMN_ADDITIONS = {
+    "revision": "INTEGER NOT NULL DEFAULT 1",
+    "content_digest": "TEXT",
+    "decision_reason": "TEXT",
+}
+
+PENDING_V6_COLUMN_ADDITIONS = {
+    "revision": "INTEGER NOT NULL DEFAULT 1",
+    "disposition_reason": "TEXT",
+    "disposition_actor": "TEXT",
+    "resolved_record_id": "TEXT",
+    "resolution_fingerprint": "TEXT",
+    "resolution_response_json": "TEXT",
+}
+
+IDEMPOTENCY_V6_COLUMN_ADDITIONS = {
+    "request_fingerprint": "TEXT",
+}
+
+CHANGE_V6_COLUMN_ADDITIONS = {
+    "actor": "TEXT",
+    "session_id": "TEXT",
+    "reason": "TEXT",
+    "action_digest": "TEXT",
 }
 
 
@@ -507,13 +562,81 @@ def _ensure_v5_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(MIGRATION_5)
 
 
-def connect(database: Path, *, read_only: bool = False) -> sqlite3.Connection:
-    if read_only:
-        uri = f"{database.expanduser().resolve().as_uri()}?mode=ro"
-        connection = sqlite3.connect(uri, timeout=5.0, uri=True)
+def _ensure_v6_schema(connection: sqlite3.Connection) -> None:
+    """Add Target V3 concurrency, authority, and workstream membership state."""
+
+    _add_missing_columns(connection, "projects", PROJECT_V6_COLUMN_ADDITIONS)
+    _add_missing_columns(connection, "workstreams", WORKSTREAM_V6_COLUMN_ADDITIONS)
+    _add_missing_columns(
+        connection, "project_proposals", PROJECT_PROPOSAL_V6_COLUMN_ADDITIONS
+    )
+    _add_missing_columns(
+        connection, "workstream_proposals", WORKSTREAM_PROPOSAL_V6_COLUMN_ADDITIONS
+    )
+    _add_missing_columns(connection, "pending_captures", PENDING_V6_COLUMN_ADDITIONS)
+    _add_missing_columns(connection, "idempotency_keys", IDEMPOTENCY_V6_COLUMN_ADDITIONS)
+    _add_missing_columns(connection, "changes", CHANGE_V6_COLUMN_ADDITIONS)
+    connection.executescript(MIGRATION_6)
+    connection.execute(
+        "INSERT OR IGNORE INTO workstream_projects(workstream_id, project_id, added_at) "
+        "SELECT id, project_id, COALESCE(registered_at, created_at) FROM workstreams "
+        "WHERE project_id IS NOT NULL"
+    )
+
+
+def _is_owner_private(path: Path) -> bool:
+    if os.name == "nt":
+        return True
+    return stat.S_IMODE(path.stat().st_mode) & 0o077 == 0
+
+
+def _ensure_private_existing(path: Path, *, kind: str) -> None:
+    if not _is_owner_private(path):
+        raise AuthorityError(
+            f"{kind} permissions are not owner-private: {path}",
+            code="unsafe_storage_permissions",
+            details={"path": str(path), "required": "owner-only"},
+            next_actions=["Run agent-worklog doctor for the exact confirmed remediation."],
+        )
+
+
+def _prepare_writable_database(database: Path) -> None:
+    if database.parent.exists():
+        _ensure_private_existing(database.parent, kind="Database directory")
     else:
-        database.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(database, timeout=5.0)
+        database.parent.mkdir(mode=0o700, parents=True)
+        if os.name != "nt":
+            os.chmod(database.parent, 0o700)
+    if database.exists():
+        _ensure_private_existing(database, kind="Database file")
+
+
+def connect(database: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    database = database.expanduser().resolve()
+    try:
+        if read_only:
+            if not database.is_file():
+                raise IntegrityError(
+                    f"Worklog storage does not exist: {database}",
+                    code="storage_absent",
+                )
+            _ensure_private_existing(database.parent, kind="Database directory")
+            _ensure_private_existing(database, kind="Database file")
+            uri = f"{database.as_uri()}?mode=ro"
+            connection = sqlite3.connect(uri, timeout=5.0, uri=True)
+        else:
+            _prepare_writable_database(database)
+            connection = sqlite3.connect(database, timeout=5.0)
+            if os.name != "nt":
+                os.chmod(database, 0o600)
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).casefold() or "busy" in str(exc).casefold():
+            raise LockedError(f"Unable to open locked Worklog storage: {database}") from exc
+        raise IntegrityError(
+            f"Unable to open Worklog storage: {database}",
+            code="storage_open_failed",
+            details={"path": str(database)},
+        ) from exc
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 5000")
@@ -523,6 +646,10 @@ def connect(database: Path, *, read_only: bool = False) -> sqlite3.Connection:
         return connection
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA synchronous = NORMAL")
+    if os.name != "nt":
+        for sidecar in (database.with_name(database.name + "-wal"), database.with_name(database.name + "-shm")):
+            if sidecar.exists():
+                os.chmod(sidecar, 0o600)
     try:
         migrate(connection)
     except Exception:
@@ -538,19 +665,24 @@ def _validate_read_only_schema(connection: sqlite3.Connection) -> None:
         ).fetchone()
     except sqlite3.OperationalError as exc:
         connection.close()
-        raise WorklogError(
+        if "locked" in str(exc).casefold() or "busy" in str(exc).casefold():
+            raise LockedError("Worklog storage is locked by another process") from exc
+        raise IntegrityError(
             "Worklog storage is not initialized; open it once with write access before reading"
+            , code="schema_uninitialized"
         ) from exc
     current = int(row[0])
     if current != SCHEMA_VERSION:
         connection.close()
         if current > SCHEMA_VERSION:
-            raise WorklogError(
+            raise IntegrityError(
                 f"Database schema version {current} is newer than supported version {SCHEMA_VERSION}"
+                , code="schema_newer"
             )
-        raise WorklogError(
+        raise IntegrityError(
             f"Database schema version {current} requires migration to {SCHEMA_VERSION}; "
             "open it once with write access before reading"
+            , code="schema_migration_required"
         )
 
 
@@ -560,7 +692,10 @@ def migrate(connection: sqlite3.Connection) -> None:
     )
     current = connection.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
     if current > SCHEMA_VERSION:
-        raise WorklogError(f"Database schema version {current} is newer than supported version {SCHEMA_VERSION}")
+        raise IntegrityError(
+            f"Database schema version {current} is newer than supported version {SCHEMA_VERSION}",
+            code="schema_newer",
+        )
     if current < 1:
         try:
             connection.executescript(MIGRATION_1)
@@ -614,4 +749,14 @@ def migrate(connection: sqlite3.Connection) -> None:
         current = 5
     elif current == 5:
         _ensure_v5_schema(connection)
+        connection.commit()
+    if current < 6:
+        _ensure_v6_schema(connection)
+        connection.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) "
+            "VALUES (6, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
+        )
+        connection.commit()
+    elif current == 6:
+        _ensure_v6_schema(connection)
         connection.commit()

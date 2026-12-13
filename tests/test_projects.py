@@ -12,7 +12,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from agent_worklog.backfill import BackfillStore, CandidateInput, SourceConversationInput
 from agent_worklog.database import MIGRATION_1, MIGRATION_2, MIGRATION_3, connect
-from agent_worklog.errors import ConflictError, ValidationError
+from agent_worklog.errors import ConflictError, NotFoundError, ValidationError
 from agent_worklog.models import CheckpointInput, QueryInput
 from agent_worklog.project_discovery import discover_project_clusters
 from agent_worklog.project_models import (
@@ -31,6 +31,7 @@ from agent_worklog.project_models import (
 )
 from agent_worklog.repository import SQLiteRepository
 from agent_worklog.service import WorklogService
+from tests.helpers import ConfirmingProvider
 
 
 def digest(value: str) -> str:
@@ -43,7 +44,11 @@ class ProjectServiceTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.connection = connect(self.root / "worklog.sqlite3")
         self.repository = SQLiteRepository(self.connection)
-        self.service = WorklogService(self.repository, device_id="device-test")
+        self.service = WorklogService(
+            self.repository,
+            device_id="device-test",
+            confirmation_provider=ConfirmingProvider(),
+        )
 
     def tearDown(self) -> None:
         self.connection.close()
@@ -73,6 +78,9 @@ class ProjectServiceTest(unittest.TestCase):
         )
 
     def checkpoint(self, value: dict) -> dict:
+        value = dict(value)
+        if value.get("record_id") and "expected_revision" not in value:
+            value["expected_revision"] = self.service.current_record_revision(value["record_id"])
         return self.service.checkpoint(
             CheckpointInput.model_validate(value),
             idempotency_key=None,
@@ -169,6 +177,113 @@ class ProjectServiceTest(unittest.TestCase):
         self.assertEqual("needs_input", ambiguous["result"])
         self.assertEqual(2, len(ambiguous["candidates"]))
 
+    def test_project_resolution_honours_exact_and_combined_selectors(self) -> None:
+        self.register(
+            "alpha-project",
+            aliases=[{"alias": "Alpha Alias", "alias_type": "name"}],
+        )
+        self.register(
+            "beta-project",
+            aliases=[{"alias": "Beta Alias", "alias_type": "name"}],
+        )
+
+        resolved = self.service.resolve_project(
+            ProjectResolveInput(
+                project_id="alpha-project",
+                name_or_alias="Alpha Alias",
+            )
+        )
+        self.assertEqual("alpha-project", resolved["project"]["id"])
+
+        with self.assertRaises(NotFoundError) as missing:
+            self.service.resolve_project(
+                ProjectResolveInput(
+                    project_id="missing-project",
+                    name_or_alias="Alpha Alias",
+                )
+            )
+        self.assertEqual("project_not_found", missing.exception.machine_code)
+
+        with self.assertRaises(ConflictError) as conflict:
+            self.service.resolve_project(
+                ProjectResolveInput(
+                    project_id="alpha-project",
+                    name_or_alias="Beta Alias",
+                )
+            )
+        self.assertEqual("selector_conflict", conflict.exception.machine_code)
+
+    def test_workstream_resolution_uses_all_projects_and_rejects_archived_assignment(self) -> None:
+        for project_id in ("alpha-project", "beta-project", "gamma-project"):
+            self.register(project_id)
+        self.service.register_workstream(
+            WorkstreamRegistrationInput(
+                workstream_id="multi-project-stream",
+                project_ids=["alpha-project", "beta-project"],
+                display_name="Multi Project Stream",
+                aliases=["Multi Stream"],
+                registration_authority="test user",
+            ),
+            agent="test-agent",
+            session_id="test-session",
+        )
+        self.service.register_workstream(
+            WorkstreamRegistrationInput(
+                workstream_id="other-stream",
+                project_id="gamma-project",
+                display_name="Other Stream",
+                registration_authority="test user",
+            ),
+            agent="test-agent",
+            session_id="test-session",
+        )
+
+        resolved = self.service.resolve_workstream(
+            WorkstreamResolveInput(
+                workstream_id="multi-project-stream",
+                project_id="beta-project",
+            )
+        )
+        self.assertEqual("multi-project-stream", resolved["workstream"]["id"])
+
+        with self.assertRaises(NotFoundError) as missing:
+            self.service.resolve_workstream(
+                WorkstreamResolveInput(
+                    workstream_id="missing-stream",
+                    name_or_alias="Multi Stream",
+                )
+            )
+        self.assertEqual("workstream_not_found", missing.exception.machine_code)
+
+        with self.assertRaises(ConflictError) as conflict:
+            self.service.resolve_workstream(
+                WorkstreamResolveInput(
+                    workstream_id="multi-project-stream",
+                    name_or_alias="Other Stream",
+                )
+            )
+        self.assertEqual("selector_conflict", conflict.exception.machine_code)
+
+        current = self.service.get_workstream("multi-project-stream")
+        self.service.update_workstream(
+            "multi-project-stream",
+            WorkstreamUpdateInput(
+                expected_revision=current["revision"],
+                status="archived",
+                correction_reason="No longer accepts new record assignments",
+            ),
+        )
+        with self.assertRaisesRegex(ValidationError, "not registered"):
+            self.work_item(
+                "Archived stream assignment",
+                project_memberships=[
+                    {"project_id": "beta-project", "role": "primary"}
+                ],
+                workstream_memberships=[
+                    {"workstream_id": "multi-project-stream", "role": "primary"}
+                ],
+            )
+
     def test_project_proposals_require_explicit_approval_or_rejection(self) -> None:
         proposed = self.service.propose_project(
             ProjectProposalInput.model_validate(
@@ -196,7 +311,10 @@ class ProjectServiceTest(unittest.TestCase):
         approved = self.service.approve_project_proposal(
             proposed["proposal_id"],
             ProjectApprovalInput(
-                registration_authority="user approved the historical project"
+                registration_authority="user approved the historical project",
+                expected_digest=proposed["digest"],
+                expected_state="pending",
+                reason="The evidence identifies a durable project",
             ),
             agent="test-agent",
             session_id="test-session",
@@ -206,6 +324,31 @@ class ProjectServiceTest(unittest.TestCase):
         self.assertEqual(
             "user approved the historical project",
             approved["project"]["registration_authority"],
+        )
+        repeated_approval = ProjectApprovalInput(
+            registration_authority="user approved the historical project",
+            expected_digest=proposed["digest"],
+            expected_state="pending",
+            reason="The evidence identifies a durable project",
+        )
+        replayed = self.service.approve_project_proposal(
+            proposed["proposal_id"],
+            repeated_approval,
+            agent="test-agent",
+            session_id="test-session",
+        )
+        self.assertEqual("replayed", replayed["result"])
+        with self.assertRaises(ConflictError) as changed_decision:
+            self.service.approve_project_proposal(
+                proposed["proposal_id"],
+                repeated_approval.model_copy(
+                    update={"reason": "Approve for a different stated reason"}
+                ),
+                agent="test-agent",
+                session_id="test-session",
+            )
+        self.assertEqual(
+            "terminal_proposal_conflict", changed_decision.exception.machine_code
         )
 
         second = self.service.propose_project(
@@ -222,8 +365,24 @@ class ProjectServiceTest(unittest.TestCase):
         rejected = self.service.reject_project_proposal(
             second["proposal_id"],
             reason="This label is a workstream, not a project",
+            expected_digest=second["digest"],
         )
         self.assertEqual("rejected", rejected["result"])
+        rejected_replay = self.service.reject_project_proposal(
+            second["proposal_id"],
+            reason="This label is a workstream, not a project",
+            expected_digest=second["digest"],
+        )
+        self.assertEqual("replayed", rejected_replay["result"])
+        with self.assertRaises(ConflictError) as rejected_conflict:
+            self.service.reject_project_proposal(
+                second["proposal_id"],
+                reason="A different terminal decision",
+                expected_digest=second["digest"],
+            )
+        self.assertEqual(
+            "terminal_proposal_conflict", rejected_conflict.exception.machine_code
+        )
 
     def test_multi_project_membership_parent_inheritance_and_ambiguity(self) -> None:
         for project_id in ("alpha-project", "beta-project", "gamma-project"):
@@ -353,6 +512,7 @@ class ProjectServiceTest(unittest.TestCase):
         corrected = self.service.update_project(
             "source-project",
             ProjectUpdateInput(
+                expected_revision=self.service.get_project("source-project")["revision"],
                 display_name="Corrected Source",
                 aliases=[{"alias": "Source Legacy", "alias_type": "historical"}],
                 status="archived",
@@ -368,6 +528,8 @@ class ProjectServiceTest(unittest.TestCase):
                 target_project_id="target-project",
                 rationale="Both registrations describe one project",
                 merge_authority="test user",
+                expected_source_revision=self.service.get_project("source-project")["revision"],
+                expected_target_revision=self.service.get_project("target-project")["revision"],
             ),
         )
         self.assertEqual("merged", merged["result"])
@@ -386,6 +548,88 @@ class ProjectServiceTest(unittest.TestCase):
             "target-project",
             self.service.get_workstream("source-stream")["project_id"],
         )
+
+    def test_project_membership_repairs_are_atomic_and_revision_guarded(self) -> None:
+        self.register("source-project")
+        self.register("target-project")
+        self.service.register_workstream(
+            WorkstreamRegistrationInput(
+                workstream_id="source-stream",
+                project_id="source-project",
+                display_name="Source Stream",
+                registration_authority="test user",
+            ),
+            agent="test-agent",
+            session_id="test-session",
+        )
+        record = self.work_item(
+            "Repair project membership",
+            project_memberships=[{"project_id": "source-project", "role": "primary"}],
+            workstream_memberships=[{"workstream_id": "source-stream", "role": "primary"}],
+        )
+        record_id = record["record"]["id"]
+        stale_revision = record["revision"]
+        updated = self.checkpoint(
+            {
+                "record_id": record_id,
+                "summary": "Advance the record revision before repair",
+            }
+        )
+
+        stale_update = ProjectUpdateInput(
+            expected_revision=self.service.get_project("source-project")["revision"],
+            status="archived",
+            correction_reason="Move the active record to its actual project",
+            membership_repairs=[
+                {
+                    "record_id": record_id,
+                    "expected_revision": stale_revision,
+                    "project_memberships": [
+                        {"project_id": "target-project", "role": "primary"}
+                    ],
+                    "workstream_memberships": [],
+                }
+            ],
+        )
+        with self.assertRaises(ConflictError) as stale:
+            self.service.update_project("source-project", stale_update)
+        self.assertEqual("stale_revision", stale.exception.machine_code)
+        self.assertEqual("active", self.service.get_project("source-project")["status"])
+        self.assertEqual(
+            ["source-project"],
+            [
+                item["project_id"]
+                for item in self.repository.list_record_projects(record_id)
+            ],
+        )
+
+        repaired = self.service.update_project(
+            "source-project",
+            ProjectUpdateInput.model_validate(
+                {
+                    **stale_update.model_dump(mode="json", exclude_unset=True),
+                    "membership_repairs": [
+                        {
+                            "record_id": record_id,
+                            "expected_revision": updated["revision"],
+                            "project_memberships": [
+                                {"project_id": "target-project", "role": "primary"}
+                            ],
+                            "workstream_memberships": [],
+                        }
+                    ],
+                }
+            ),
+        )
+        self.assertEqual("archived", repaired["project"]["status"])
+        self.assertEqual(
+            ["target-project"],
+            [
+                item["project_id"]
+                for item in self.repository.list_record_projects(record_id)
+            ],
+        )
+        self.assertEqual([], self.repository.list_record_workstreams(record_id))
 
     def test_workstream_resolution_proposals_updates_and_merge_have_project_parity(self) -> None:
         self.register("alpha-project")
@@ -425,15 +669,46 @@ class ProjectServiceTest(unittest.TestCase):
         )
         approved = self.service.approve_workstream_proposal(
             proposal["proposal_id"],
-            WorkstreamApprovalInput(registration_authority="test user approved"),
+            WorkstreamApprovalInput(
+                registration_authority="test user approved",
+                expected_digest=proposal["digest"],
+                expected_state="pending",
+                reason="The evidence identifies a bounded workstream",
+            ),
             agent="test-agent",
             session_id="test-session",
         )
         self.assertEqual("reviewed-stream", approved["workstream"]["id"])
+        repeated_approval = WorkstreamApprovalInput(
+            registration_authority="test user approved",
+            expected_digest=proposal["digest"],
+            expected_state="pending",
+            reason="The evidence identifies a bounded workstream",
+        )
+        replayed = self.service.approve_workstream_proposal(
+            proposal["proposal_id"],
+            repeated_approval,
+            agent="test-agent",
+            session_id="test-session",
+        )
+        self.assertEqual("replayed", replayed["result"])
+        with self.assertRaises(ConflictError) as changed_decision:
+            self.service.approve_workstream_proposal(
+                proposal["proposal_id"],
+                repeated_approval.model_copy(
+                    update={"reason": "Approve with a different terminal decision"}
+                ),
+                agent="test-agent",
+                session_id="test-session",
+            )
+        self.assertEqual(
+            "terminal_proposal_conflict", changed_decision.exception.machine_code
+        )
 
         updated = self.service.update_workstream(
             "source-stream",
             WorkstreamUpdateInput(
+                expected_revision=self.service.get_workstream("source-stream")["revision"],
                 summary="Corrected scope",
                 correction_reason="Clarify the Workstream boundary",
             ),
@@ -441,6 +716,7 @@ class ProjectServiceTest(unittest.TestCase):
         self.assertEqual("Corrected scope", updated["workstream"]["summary"])
         record = self.work_item(
             "Move Workstream membership",
+            project_memberships=[{"project_id": "alpha-project", "role": "primary"}],
             workstream_memberships=[{"workstream_id": "source-stream", "role": "primary"}],
         )
         merged = self.service.merge_workstream(
@@ -449,6 +725,8 @@ class ProjectServiceTest(unittest.TestCase):
                 target_workstream_id="target-stream",
                 rationale="Duplicate delivery streams",
                 merge_authority="test user",
+                expected_source_revision=self.service.get_workstream("source-stream")["revision"],
+                expected_target_revision=self.service.get_workstream("target-stream")["revision"],
             ),
         )
         self.assertEqual("merged", merged["result"])
@@ -478,6 +756,7 @@ class ProjectServiceTest(unittest.TestCase):
         raw.commit()
         raw.close()
 
+        database.chmod(0o600)
         migrated = connect(database)
         try:
             columns = {
@@ -485,7 +764,7 @@ class ProjectServiceTest(unittest.TestCase):
             }
             self.assertIn("proposed_on_device", columns)
             version = migrated.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-            self.assertEqual(5, version)
+            self.assertEqual(6, version)
         finally:
             migrated.close()
 
@@ -513,6 +792,7 @@ class ProjectServiceTest(unittest.TestCase):
         finally:
             raw.close()
 
+        database.chmod(0o600)
         migrated = connect(database)
         try:
             memberships = migrated.execute(
@@ -553,6 +833,7 @@ class ProjectServiceTest(unittest.TestCase):
         finally:
             raw.close()
 
+        database.chmod(0o600)
         migrated = connect(database)
         try:
             tags = migrated.execute(
@@ -584,6 +865,7 @@ class ProjectServiceTest(unittest.TestCase):
         finally:
             raw.close()
 
+        database.chmod(0o600)
         migrated = connect(database)
         try:
             aliases = migrated.execute(
@@ -624,6 +906,7 @@ class ProjectServiceTest(unittest.TestCase):
         finally:
             raw.close()
 
+        database.chmod(0o600)
         migrated = connect(database)
         try:
             aliases = migrated.execute(

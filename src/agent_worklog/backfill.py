@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import unicodedata
+import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .errors import ConflictError, NotFoundError, ValidationError
+from .errors import AuthorityError, ConflictError, IntegrityError, NotFoundError, ValidationError
 from .models import CheckpointInput
 from .record_types import RecordTypeRegistry, default_registry
 from .service import canonical_json, ensure_no_secret_material, to_utc_text, utc_now
@@ -22,7 +26,7 @@ from .settings import DEFAULT_MAX_CONTAINMENT_DEPTH
 
 
 STAGING_SCHEMA_VERSION = 5
-MAX_REVIEW_ROWS = 10
+MAX_REVIEW_ROWS = 100
 MAX_MATCH_POOL = 50
 MAX_BLOCK_MEMBERS = 100
 MAX_PROPOSALS_PER_CANDIDATE = 5
@@ -66,7 +70,7 @@ class CandidateParentInput(StagingModel):
     source_key: str | None = Field(default=None, min_length=3, max_length=500)
     ordinal: int = Field(ge=1)
     confidence: float = Field(ge=0, le=1)
-    rationale: str = Field(min_length=1, max_length=1000)
+    rationale: str = Field(min_length=1)
 
 
 class CandidateInput(StagingModel):
@@ -74,8 +78,8 @@ class CandidateInput(StagingModel):
     ordinal: int = Field(ge=1)
     checkpoint: CheckpointInput
     confidence: float = Field(ge=0, le=1)
-    evidence_codes: list[str] = Field(default_factory=list, max_length=30)
-    provenance: list[ProvenanceInput] = Field(default_factory=list, max_length=100)
+    evidence_codes: list[str] = Field(default_factory=list)
+    provenance: list[ProvenanceInput] = Field(default_factory=list)
     parent: CandidateParentInput | None = None
 
 
@@ -83,14 +87,14 @@ class CandidateParentAssignmentInput(StagingModel):
     child_candidate_id: str = Field(min_length=1, max_length=200)
     parent_candidate_id: str = Field(min_length=1, max_length=200)
     confidence: float = Field(ge=0, le=1)
-    rationale: str = Field(min_length=1, max_length=1000)
+    rationale: str = Field(min_length=1)
 
 
 class ExistingRecordInput(StagingModel):
     record_id: str = Field(min_length=1, max_length=200)
     record_type: str = Field(pattern=r"^[a-z][a-z0-9-]*$")
-    title: str = Field(min_length=1, max_length=300)
-    summary: str = Field(default="", max_length=2000)
+    title: str = Field(min_length=1)
+    summary: str = ""
     project_id: str | None = Field(default=None, max_length=200)
     workstream_id: str | None = Field(default=None, max_length=200)
     type_status: str = Field(pattern=r"^[a-z][a-z0-9_-]*$")
@@ -113,8 +117,10 @@ class ProposalBuildResult(StagingModel):
 
 class ReviewDecisionInput(StagingModel):
     group_id: str = Field(min_length=1, max_length=100)
+    expected_input_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_state: Literal["pending", "decided"]
     action: Literal["attach_existing", "collapse_create", "create_separately", "relate", "skip", "needs_more"]
-    rationale: str | None = Field(default=None, max_length=1000)
+    rationale: str | None = None
     reviewer: str = Field(min_length=1, max_length=200)
     decided_at: datetime | None = None
 
@@ -233,6 +239,38 @@ CREATE TABLE IF NOT EXISTS review_decisions (
     rationale TEXT,
     reviewer TEXT NOT NULL,
     decided_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_decision_history (
+    history_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    rationale TEXT,
+    reviewer TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS review_decision_history_group_time
+ON review_decision_history(group_id, decided_at, history_id);
+
+CREATE TABLE IF NOT EXISTS source_disposition_history (
+    history_id TEXT PRIMARY KEY,
+    source_key TEXT NOT NULL REFERENCES source_conversations(source_key),
+    previous_status TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    reviewer TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS source_disposition_history_source_time
+ON source_disposition_history(source_key, decided_at, history_id);
+
+CREATE TABLE IF NOT EXISTS staging_idempotency_keys (
+    idempotency_key TEXT PRIMARY KEY,
+    request_fingerprint TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS import_results (
@@ -456,21 +494,74 @@ class BackfillStore:
         database: Path,
         *,
         registry: RecordTypeRegistry | None = None,
+        read_only: bool = False,
     ) -> None:
-        database.parent.mkdir(parents=True, exist_ok=True)
-        self.database = database
-        self._connection = sqlite3.connect(database, timeout=5.0)
+        self.database = database.expanduser().resolve()
+        self._read_only = read_only
+        self._transaction_depth = 0
+        existed = self.database.exists()
+        if existed:
+            if not self.database.is_file():
+                raise IntegrityError(
+                    f"Backfill staging path is not a file: {self.database}",
+                    code="staging_invalid_path",
+                )
+            self._require_private(self.database.parent, kind="Staging directory")
+            self._require_private(self.database, kind="Staging database")
+        if read_only:
+            if not existed:
+                raise IntegrityError(
+                    f"Backfill staging storage does not exist: {self.database}",
+                    code="staging_absent",
+                )
+            uri = f"{self.database.as_uri()}?mode=ro"
+            self._connection = sqlite3.connect(uri, timeout=5.0, uri=True)
+        else:
+            if not existed:
+                if self.database.parent.exists():
+                    self._require_private(self.database.parent, kind="Staging directory")
+                else:
+                    self.database.parent.mkdir(mode=0o700, parents=True)
+                    if os.name != "nt":
+                        os.chmod(self.database.parent, 0o700)
+            self._connection = sqlite3.connect(self.database, timeout=5.0)
+            if os.name != "nt" and not existed:
+                os.chmod(self.database, 0o600)
         self._connection.row_factory = sqlite3.Row
         try:
             self._connection.execute("PRAGMA foreign_keys = ON")
-            self._connection.execute("PRAGMA journal_mode = WAL")
             self._connection.execute("PRAGMA busy_timeout = 5000")
-            self._connection.executescript(STAGING_SCHEMA)
             self._registry = registry or default_registry()
-            self._initialize_version()
+            if read_only:
+                self._connection.execute("PRAGMA query_only = ON")
+                self._validate_version()
+            else:
+                if existed:
+                    self._validate_version()
+                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._connection.executescript(STAGING_SCHEMA)
+                self._initialize_version()
+                if os.name != "nt":
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = self.database.with_name(self.database.name + suffix)
+                        if sidecar.exists():
+                            os.chmod(sidecar, 0o600)
         except Exception:
             self._connection.close()
             raise
+
+    @staticmethod
+    def _require_private(path: Path, *, kind: str) -> None:
+        if os.name == "nt":
+            return
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            raise AuthorityError(
+                f"{kind} permissions are not owner-private: {path}",
+                code="unsafe_storage_permissions",
+                details={"path": str(path), "observed": f"{mode:04o}", "required": "owner-only"},
+                next_actions=["Run agent-worklog doctor for the exact confirmed remediation."],
+            )
 
     def __enter__(self) -> "BackfillStore":
         return self
@@ -481,256 +572,74 @@ class BackfillStore:
     def close(self) -> None:
         self._connection.close()
 
+    @contextmanager
+    def transaction(self):
+        """Commit one staging mutation, including its idempotency response, atomically."""
+
+        self._assert_mutable()
+        outermost = self._transaction_depth == 0
+        if outermost:
+            self._connection.execute("BEGIN IMMEDIATE")
+        self._transaction_depth += 1
+        try:
+            yield
+        except Exception:
+            self._transaction_depth -= 1
+            if outermost:
+                self._connection.rollback()
+            raise
+        else:
+            self._transaction_depth -= 1
+            if outermost:
+                self._connection.commit()
+
+    @contextmanager
+    def _transaction(self):
+        if self._transaction_depth:
+            yield
+            return
+        with self.transaction():
+            yield
+
     def _initialize_version(self) -> None:
         row = self._connection.execute(
             "SELECT value FROM staging_metadata WHERE key = 'schema_version'"
         ).fetchone()
         version = int(row[0]) if row else None
-        if version == 1:
-            self._migrate_v1_to_current()
-            version = STAGING_SCHEMA_VERSION
-        elif version == 2:
-            self._migrate_v2_to_v3()
-            version = 3
-        if version == 3:
-            self._migrate_v3_to_v4()
-            version = 4
-        if version == 4:
-            self._migrate_v4_to_v5()
-            version = 5
         if version not in {None, STAGING_SCHEMA_VERSION}:
-            raise ValidationError(f"Unsupported staging schema version: {version}")
+            raise IntegrityError(
+                f"Staging schema version {version} requires an explicit copy migration to "
+                f"{STAGING_SCHEMA_VERSION}",
+                code="staging_migration_required",
+            )
         elif version is None:
-            with self._connection:
+            with self._transaction():
                 self._connection.execute(
                     "INSERT INTO staging_metadata(key, value) VALUES ('schema_version', ?)",
                     (str(STAGING_SCHEMA_VERSION),),
                 )
         self._create_v2_indexes()
 
-    def _migrate_v1_to_current(self) -> None:
-        frozen = self._connection.execute(
-            "SELECT value FROM staging_metadata WHERE key = 'plan_digest'"
-        ).fetchone()
-        if frozen:
-            raise ConflictError(
-                "Cannot migrate a frozen v1 backfill plan; retain it for import or start a new staging database"
-            )
-
-        additions = {
-            "candidates": {
-                "content_fingerprint": "TEXT",
-                "parent_source_key": "TEXT",
-                "parent_ordinal": "INTEGER",
-                "parent_confidence": "REAL",
-                "parent_rationale": "TEXT",
-            },
-            "canonical_fingerprints": {
-                "workstream_id": "TEXT",
-                "type_status": "TEXT",
-                "started_at": "TEXT",
-                "checkpoint_json": "TEXT",
-                "content_fingerprint": "TEXT",
-                "parent_record_id": "TEXT",
-            },
-            "dedup_groups": {
-                "proposal_kind": "TEXT NOT NULL DEFAULT 'exact_duplicate'",
-                "score": "REAL NOT NULL DEFAULT 1.0",
-                "signals_json": "TEXT NOT NULL DEFAULT '{}'",
-                "requires_review": "INTEGER NOT NULL DEFAULT 1",
-                "relationship": "TEXT",
-                "source_member_kind": "TEXT",
-                "source_member_id": "TEXT",
-                "target_member_kind": "TEXT",
-                "target_member_id": "TEXT",
-                "input_digest": "TEXT",
-            },
-        }
+    def _validate_version(self) -> None:
         try:
-            with self._connection:
-                for table, columns in additions.items():
-                    existing = self._column_names(table)
-                    for column, declaration in columns.items():
-                        if column not in existing:
-                            self._connection.execute(
-                                f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
-                            )
-
-                for row in self._connection.execute(
-                    "SELECT candidate_id, checkpoint_json FROM candidates"
-                ).fetchall():
-                    checkpoint = CheckpointInput.model_validate(json.loads(row["checkpoint_json"]))
-                    self._connection.execute(
-                        "UPDATE candidates SET fingerprint = ?, content_fingerprint = ? "
-                        "WHERE candidate_id = ?",
-                        (
-                            checkpoint_fingerprint(checkpoint),
-                            checkpoint_content_fingerprint(checkpoint, registry=self._registry),
-                            row["candidate_id"],
-                        ),
-                    )
-
-                # A v1 canonical row contains only an identity fingerprint. It cannot be
-                # upgraded into a trustworthy full-content snapshot, so require refresh.
-                self._connection.execute("DELETE FROM canonical_fingerprints")
-                self._connection.execute(
-                    "DELETE FROM staging_metadata WHERE key IN "
-                    "('canonical_snapshot_digest', 'canonical_snapshot_at', "
-                    "'proposals_input_digest', 'proposals_built_at')"
-                )
-                self._connection.execute(
-                    "UPDATE dedup_groups SET input_digest = NULL, "
-                    "signals_json = ?, requires_review = 1",
-                    (canonical_json({"legacy_v1_proposal": True}),),
-                )
-                self._connection.execute(
-                    "UPDATE staging_metadata SET value = ? WHERE key = 'schema_version'",
-                    (str(STAGING_SCHEMA_VERSION),),
-                )
-        except (ValueError, json.JSONDecodeError) as error:
-            raise ValidationError(f"Cannot migrate invalid v1 candidate checkpoint: {error}") from error
-
-    def _migrate_v2_to_v3(self) -> None:
-        if self._connection.execute(
-            "SELECT value FROM staging_metadata WHERE key = 'plan_digest'"
-        ).fetchone():
-            raise ConflictError(
-                "Cannot migrate a frozen v2 backfill plan; retain it for import or start a new staging database"
+            row = self._connection.execute(
+                "SELECT value FROM staging_metadata WHERE key = 'schema_version'"
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            raise IntegrityError(
+                "Backfill staging storage is not initialized",
+                code="staging_uninitialized",
+            ) from exc
+        version = int(row[0]) if row else None
+        if version != STAGING_SCHEMA_VERSION:
+            raise IntegrityError(
+                f"Staging schema version {version} requires an explicit copy migration to "
+                f"{STAGING_SCHEMA_VERSION}",
+                code="staging_migration_required",
             )
-        try:
-            with self._connection:
-                for row in self._connection.execute(
-                    "SELECT candidate_id, checkpoint_json FROM candidates"
-                ).fetchall():
-                    checkpoint = CheckpointInput.model_validate(json.loads(row["checkpoint_json"]))
-                    self._connection.execute(
-                        "UPDATE candidates SET content_fingerprint = ? WHERE candidate_id = ?",
-                        (
-                            checkpoint_content_fingerprint(checkpoint, registry=self._registry),
-                            row["candidate_id"],
-                        ),
-                    )
-                for row in self._connection.execute(
-                    "SELECT record_id, checkpoint_json FROM canonical_fingerprints "
-                    "WHERE checkpoint_json IS NOT NULL"
-                ).fetchall():
-                    checkpoint = CheckpointInput.model_validate(json.loads(row["checkpoint_json"]))
-                    self._connection.execute(
-                        "UPDATE canonical_fingerprints SET content_fingerprint = ? WHERE record_id = ?",
-                        (
-                            checkpoint_content_fingerprint(checkpoint, registry=self._registry),
-                            row["record_id"],
-                        ),
-                    )
-                self._connection.execute("DELETE FROM review_decisions")
-                self._connection.execute("DELETE FROM dedup_members")
-                self._connection.execute("DELETE FROM dedup_groups")
-                self._connection.execute(
-                    "DELETE FROM staging_metadata WHERE key IN "
-                    "('proposals_input_digest', 'proposals_built_at', 'plan_digest', 'frozen_at')"
-                )
-                self._connection.execute(
-                    "UPDATE staging_metadata SET value = ? WHERE key = 'schema_version'",
-                    ("3",),
-                )
-        except (ValueError, json.JSONDecodeError) as error:
-            raise ValidationError(f"Cannot migrate invalid v2 checkpoint: {error}") from error
-
-    def _migrate_v3_to_v4(self) -> None:
-        additions = {
-            "candidates": {
-                "parent_source_key": "TEXT",
-                "parent_ordinal": "INTEGER",
-                "parent_confidence": "REAL",
-                "parent_rationale": "TEXT",
-            },
-            "canonical_fingerprints": {"parent_record_id": "TEXT"},
-        }
-        with self._connection:
-            for table, columns in additions.items():
-                existing = self._column_names(table)
-                for column, declaration in columns.items():
-                    if column not in existing:
-                        self._connection.execute(
-                            f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
-                        )
-            self._connection.execute(
-                "UPDATE staging_metadata SET value = ? WHERE key = 'schema_version'",
-                ("4",),
-            )
-
-    def _migrate_v4_to_v5(self) -> None:
-        frozen = self._connection.execute(
-            "SELECT key FROM staging_metadata "
-            "WHERE key IN ('plan_digest', 'frozen_at') LIMIT 1"
-        ).fetchone()
-        if frozen:
-            raise ConflictError(
-                "Cannot migrate a frozen v4 backfill plan; retain it for import or start a new staging database"
-            )
-        snapshot_complete = (
-            self._metadata("canonical_snapshot_digest") is not None
-            and self._metadata("canonical_snapshot_at") is not None
-        )
-        try:
-            with self._connection:
-                for row in self._connection.execute(
-                    "SELECT candidate_id, checkpoint_json FROM candidates"
-                ).fetchall():
-                    checkpoint = CheckpointInput.model_validate(json.loads(row["checkpoint_json"]))
-                    self._connection.execute(
-                        "UPDATE candidates SET fingerprint = ?, content_fingerprint = ? "
-                        "WHERE candidate_id = ?",
-                        (
-                            checkpoint_fingerprint(checkpoint),
-                            checkpoint_content_fingerprint(checkpoint, registry=self._registry),
-                            row["candidate_id"],
-                        ),
-                    )
-                for row in self._connection.execute(
-                    "SELECT record_id, checkpoint_json FROM canonical_fingerprints"
-                ).fetchall():
-                    if not row["checkpoint_json"]:
-                        raise ValidationError(
-                            "Cannot migrate v4 canonical fingerprint without a checkpoint: "
-                            f"{row['record_id']}"
-                        )
-                    checkpoint = CheckpointInput.model_validate(json.loads(row["checkpoint_json"]))
-                    self._connection.execute(
-                        "UPDATE canonical_fingerprints "
-                        "SET fingerprint = ?, content_fingerprint = ? WHERE record_id = ?",
-                        (
-                            checkpoint_fingerprint(checkpoint),
-                            checkpoint_content_fingerprint(checkpoint, registry=self._registry),
-                            row["record_id"],
-                        ),
-                    )
-                self._connection.execute("DELETE FROM review_decisions")
-                self._connection.execute("DELETE FROM dedup_members")
-                self._connection.execute("DELETE FROM dedup_groups")
-                self._delete_metadata(
-                    "proposals_input_digest",
-                    "proposals_built_at",
-                    "plan_digest",
-                    "frozen_at",
-                )
-                if snapshot_complete:
-                    self._set_metadata(
-                        "canonical_snapshot_digest",
-                        str(self.canonical_snapshot_status()["current_digest"]),
-                    )
-                self._connection.execute(
-                    "UPDATE staging_metadata SET value = ? WHERE key = 'schema_version'",
-                    (str(STAGING_SCHEMA_VERSION),),
-                )
-        except (ValueError, json.JSONDecodeError) as error:
-            raise ValidationError(f"Cannot migrate invalid v4 checkpoint: {error}") from error
-
-    def _column_names(self, table: str) -> set[str]:
-        return {str(row[1]) for row in self._connection.execute(f"PRAGMA table_info({table})")}
 
     def _create_v2_indexes(self) -> None:
-        with self._connection:
+        with self._transaction():
             self._connection.execute(
                 "CREATE INDEX IF NOT EXISTS candidates_content_fingerprint "
                 "ON candidates(record_type, content_fingerprint)"
@@ -749,6 +658,41 @@ class BackfillStore:
             "SELECT value FROM staging_metadata WHERE key = ?", (key,)
         ).fetchone()
         return str(row[0]) if row else None
+
+    def idempotent_response(
+        self, key: str, request_fingerprint: str
+    ) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT request_fingerprint, response_json FROM staging_idempotency_keys "
+            "WHERE idempotency_key = ?",
+            (key,),
+        ).fetchone()
+        if not row:
+            return None
+        if row[0] != request_fingerprint:
+            raise ConflictError(
+                "Staging idempotency key was used for a different request",
+                code="idempotency_conflict",
+            )
+        return json.loads(row[1])
+
+    def save_idempotent_response(
+        self,
+        key: str,
+        request_fingerprint: str,
+        response: Mapping[str, Any],
+    ) -> None:
+        self._connection.execute(
+            "INSERT INTO staging_idempotency_keys("
+            "idempotency_key, request_fingerprint, response_json, created_at"
+            ") VALUES (?, ?, ?, ?)",
+            (
+                key,
+                request_fingerprint,
+                canonical_json(response),
+                utc_now(),
+            ),
+        )
 
     def _set_metadata(self, key: str, value: str) -> None:
         self._connection.execute(
@@ -775,8 +719,8 @@ class BackfillStore:
         self._delete_metadata("proposals_input_digest", "proposals_built_at")
 
     def _assert_mutable(self) -> None:
-        if self.plan_digest() is not None:
-            raise ConflictError("The backfill plan is frozen; staging content can no longer change")
+        if self._read_only:
+            raise ConflictError("Backfill staging was opened read-only")
 
     def upsert_source(self, source: SourceConversationInput) -> None:
         self._assert_mutable()
@@ -788,7 +732,7 @@ class BackfillStore:
         if existing and existing[0] != source.content_digest and existing[1] != "inventoried":
             raise ConflictError(f"Processed source content changed: {source.source_key}")
         values = source.model_dump(mode="json", exclude_none=False)
-        with self._connection:
+        with self._transaction():
             self._connection.execute(
                 """
                 INSERT INTO source_conversations(
@@ -901,7 +845,7 @@ class BackfillStore:
                 f"Candidate ordinal already contains different content: {candidate.source_key}#{candidate.ordinal}"
             )
 
-        with self._connection:
+        with self._transaction():
             self._clear_unreviewed_proposals()
             self._connection.execute(
                 """
@@ -955,22 +899,59 @@ class BackfillStore:
             )
         return candidate_id
 
-    def record_no_material(self, source_key: str, reason_code: str) -> None:
+    def record_no_material(
+        self,
+        source_key: str,
+        reason: str,
+        *,
+        reviewer: str,
+        expected_status: str,
+    ) -> None:
         self._assert_mutable()
-        if not re.fullmatch(r"[a-z][a-z0-9_-]*", reason_code):
-            raise ValidationError("No-material reason must be a concise reason code")
+        if not reason.strip():
+            raise ValidationError("No-material disposition requires a reason")
+        if not reviewer.strip():
+            raise ValidationError("No-material disposition requires a reviewer")
+        source = self._connection.execute(
+            "SELECT processing_status FROM source_conversations WHERE source_key = ?",
+            (source_key,),
+        ).fetchone()
+        if not source:
+            raise NotFoundError(f"Staged source not found: {source_key}")
+        current_status = str(source[0])
+        if current_status != expected_status:
+            raise ConflictError(
+                "Source disposition state is stale",
+                code="stale_state",
+                details={"expected": expected_status, "observed": current_status},
+            )
+        if current_status not in {"inventoried", "no_material"}:
+            raise ConflictError(
+                f"Source cannot be marked no-material from {current_status}: {source_key}"
+            )
         if self._connection.execute(
             "SELECT 1 FROM candidates WHERE source_key = ?", (source_key,)
         ).fetchone():
             raise ConflictError(f"Source already has candidates: {source_key}")
-        with self._connection:
-            cursor = self._connection.execute(
+        with self._transaction():
+            self._connection.execute(
                 "UPDATE source_conversations SET processing_status = 'no_material', "
                 "no_material_reason = ? WHERE source_key = ?",
-                (reason_code, source_key),
+                (reason, source_key),
             )
-        if cursor.rowcount == 0:
-            raise NotFoundError(f"Staged source not found: {source_key}")
+            self._connection.execute(
+                "INSERT INTO source_disposition_history("
+                "history_id, source_key, previous_status, disposition, reason, reviewer, decided_at"
+                ") VALUES (?, ?, ?, 'no_material', ?, ?, ?)",
+                (
+                    f"NOMAT-{uuid.uuid4()}",
+                    source_key,
+                    current_status,
+                    reason,
+                    reviewer,
+                    utc_now(),
+                ),
+            )
 
     def assign_candidate_parents(
         self,
@@ -1042,7 +1023,7 @@ class BackfillStore:
                 raise ValidationError(
                     f"Backfill containment depth {depth} exceeds target maximum {target_max_depth}"
                 )
-        with self._connection:
+        with self._transaction():
             if not reviewed:
                 self._clear_unreviewed_proposals()
             for assignment, child, parent in resolved:
@@ -1065,7 +1046,7 @@ class BackfillStore:
         self._assert_mutable()
         if not re.fullmatch(r"[a-z][a-z0-9_-]*", error_code):
             raise ValidationError("Processing errors must use a concise non-content code")
-        with self._connection:
+        with self._transaction():
             cursor = self._connection.execute(
                 "UPDATE source_conversations SET processing_status = 'error' WHERE source_key = ?",
                 (source_key,),
@@ -1228,7 +1209,7 @@ class BackfillStore:
             }
         )
         snapshot_at = utc_now()
-        with self._connection:
+        with self._transaction():
             if self._review_started():
                 if not preserve_reviewed_plan:
                     raise ConflictError(
@@ -1864,7 +1845,7 @@ class BackfillStore:
             }
 
         built_at = utc_now()
-        with self._connection:
+        with self._transaction():
             if saved_reviews:
                 self._connection.execute("DELETE FROM review_decisions")
             self._connection.execute("DELETE FROM dedup_members")
@@ -1919,6 +1900,8 @@ class BackfillStore:
                     continue
                 decision = ReviewDecisionInput(
                     group_id=review["group_id"],
+                    expected_input_digest=input_digest,
+                    expected_state="pending",
                     action=review["action"],
                     rationale=review["rationale"],
                     reviewer=review["reviewer"],
@@ -1983,7 +1966,23 @@ class BackfillStore:
             ensure_no_secret_material(decision.model_dump(mode="json", exclude_none=True))
             self._validate_review_decision(decision)
         decided_at = utc_now()
-        with self._connection:
+        with self._transaction():
+            self._connection.executemany(
+                "INSERT INTO review_decision_history("
+                "history_id, group_id, action, rationale, reviewer, decided_at"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        f"RDH-{uuid.uuid4().hex.upper()}",
+                        decision.group_id,
+                        decision.action,
+                        decision.rationale,
+                        decision.reviewer,
+                        to_utc_text(decision.decided_at, default=decided_at),
+                    )
+                    for decision in decisions
+                ],
+            )
             self._connection.executemany(
                 """
                 INSERT INTO review_decisions(group_id, action, rationale, reviewer, decided_at)
@@ -2008,13 +2007,34 @@ class BackfillStore:
 
     def _validate_review_decision(self, decision: ReviewDecisionInput) -> None:
         proposal = self._connection.execute(
-            "SELECT proposal_kind, requires_review FROM dedup_groups WHERE group_id = ?",
+            "SELECT proposal_kind, requires_review, input_digest FROM dedup_groups "
+            "WHERE group_id = ?",
             (decision.group_id,),
         ).fetchone()
         if not proposal:
             raise NotFoundError(f"Deduplication group not found: {decision.group_id}")
         if not proposal["requires_review"]:
             raise ConflictError("Exact duplicate proposals are deterministic and do not accept reviews")
+        if decision.expected_input_digest != proposal["input_digest"]:
+            raise ConflictError(
+                "Review proposal digest is stale",
+                code="stale_digest",
+                details={
+                    "expected": decision.expected_input_digest,
+                    "observed": proposal["input_digest"],
+                },
+            )
+        already_decided = self._connection.execute(
+            "SELECT 1 FROM review_decisions WHERE group_id = ?",
+            (decision.group_id,),
+        ).fetchone() is not None
+        observed_state = "decided" if already_decided else "pending"
+        if decision.expected_state != observed_state:
+            raise ConflictError(
+                "Review proposal state is stale",
+                code="stale_state",
+                details={"expected": decision.expected_state, "observed": observed_state},
+            )
         if proposal["proposal_kind"] == "continuation" and decision.action not in {
             "relate",
             "create_separately",
@@ -2142,6 +2162,7 @@ class BackfillStore:
             output.append(
                 {
                     "group_id": group["group_id"],
+                    "input_digest": group["input_digest"],
                     "proposal_kind": group["proposal_kind"],
                     "score": group["score"],
                     "signals": json.loads(group["signals_json"]),
@@ -2170,7 +2191,8 @@ class BackfillStore:
             )
         return output
 
-    def freeze_plan(self) -> str:
+    def plan_status(self) -> dict[str, Any]:
+        blockers: list[dict[str, Any]] = []
         unfinished = int(
             self._connection.execute(
                 """
@@ -2180,54 +2202,57 @@ class BackfillStore:
             ).fetchone()[0]
         )
         if unfinished:
-            raise ConflictError(f"Cannot freeze while {unfinished} source conversations are unfinished")
+            blockers.append({"code": "unfinished_sources", "count": unfinished})
         error_count = int(self._connection.execute("SELECT COUNT(*) FROM processing_errors").fetchone()[0])
         if error_count:
-            raise ConflictError(f"Cannot freeze while {error_count} processing errors remain")
+            blockers.append({"code": "processing_errors", "count": error_count})
         snapshot_status = self.canonical_snapshot_status()
         if not snapshot_status["exists"]:
-            raise ConflictError("Cannot freeze without a canonical snapshot")
-        if not snapshot_status["fresh"]:
-            raise ConflictError("Cannot freeze a canonical snapshot whose content has changed")
+            blockers.append({"code": "canonical_snapshot_missing"})
+        elif not snapshot_status["fresh"]:
+            blockers.append({"code": "canonical_snapshot_stale"})
         proposal_status = self.proposal_status()
         if not proposal_status["built"]:
-            raise ConflictError("Cannot freeze before deduplication proposals are built")
-        if not proposal_status["fresh"]:
-            raise ConflictError("Cannot freeze stale deduplication proposals")
+            blockers.append({"code": "proposals_missing"})
+        elif not proposal_status["fresh"]:
+            blockers.append({"code": "proposals_stale"})
         unresolved = int(proposal_status["unresolved_uncertain_count"])
         if unresolved:
-            raise ConflictError(
-                f"Cannot freeze while {unresolved} uncertain proposal reviews remain unresolved"
-            )
-
-        plan = self._plan_content()
-        digest = _digest(plan)
-        existing = self.plan_digest()
-        if existing and existing != digest:
-            raise ConflictError("Frozen plan content changed unexpectedly")
-        with self._connection:
-            self._set_metadata("plan_digest", digest)
-            if self._metadata("frozen_at") is None:
-                self._set_metadata("frozen_at", utc_now())
-        return digest
+            blockers.append({"code": "reviews_unresolved", "count": unresolved})
+        digest = None if blockers else _digest(self._plan_content())
+        return {
+            "ready": not blockers,
+            "plan_digest": digest,
+            "blockers": blockers,
+            "next_actions": (
+                ["Run agent-worklog backfill import with this exact digest."]
+                if digest
+                else ["Resolve the listed blockers, then rerun backfill plan-status."]
+            ),
+        }
 
     def plan_digest(self) -> str | None:
-        row = self._connection.execute(
-            "SELECT value FROM staging_metadata WHERE key = 'plan_digest'"
-        ).fetchone()
-        return str(row[0]) if row else None
+        return self.plan_status()["plan_digest"]
 
-    def frozen_plan(self, expected_digest: str) -> dict[str, Any]:
-        """Return a validated immutable plan only when the caller names its exact digest."""
+    def ready_plan(self, expected_digest: str) -> dict[str, Any]:
+        """Return the exact current ready plan when its content digest still matches."""
 
-        frozen = self.plan_digest()
-        if frozen is None:
-            raise ConflictError("Backfill plan is not frozen")
-        if expected_digest != frozen:
-            raise ConflictError("Approved plan digest does not match the frozen plan")
+        status = self.plan_status()
+        current_digest = status["plan_digest"]
+        if current_digest is None:
+            raise ConflictError(
+                "Backfill plan is not ready",
+                code="backfill_plan_not_ready",
+                details={"blockers": status["blockers"]},
+            )
+        if expected_digest != current_digest:
+            raise ConflictError(
+                "Approved plan digest no longer matches current staging content",
+                code="stale_digest",
+            )
         plan = self._plan_content()
-        if _digest(plan) != frozen:
-            raise ConflictError("Frozen plan content changed unexpectedly")
+        if _digest(plan) != current_digest:
+            raise ConflictError("Backfill plan content changed during validation")
         return plan
 
     def _plan_content(self) -> dict[str, Any]:
@@ -2302,13 +2327,15 @@ class BackfillStore:
     def record_import_results(self, results: Sequence[ImportResultInput]) -> None:
         if not results:
             return
-        frozen = self.plan_digest()
-        if not frozen or any(result.plan_digest != frozen for result in results):
-            raise ConflictError("Import results do not belong to the frozen plan")
+        current_digest = self.plan_digest()
+        if not current_digest or any(
+            result.plan_digest != current_digest for result in results
+        ):
+            raise ConflictError("Import results do not belong to the current ready plan")
         keys = [result.import_key for result in results]
         if len(keys) != len(set(keys)):
             raise ValidationError("Import result batch cannot repeat an import_key")
-        with self._connection:
+        with self._transaction():
             for result in results:
                 serialized = result.model_dump(mode="json", exclude_none=False)
                 existing = self._connection.execute(

@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from .errors import ConflictError
+
 
 class SQLiteRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
@@ -31,16 +33,58 @@ class SQLiteRepository:
         else:
             self._connection.execute(f"RELEASE {savepoint}")
 
-    def get_idempotent_response(self, key: str) -> dict[str, Any] | None:
-        row = self._connection.execute(
-            "SELECT response_json FROM idempotency_keys WHERE idempotency_key = ?", (key,)
-        ).fetchone()
-        return json.loads(row[0]) if row else None
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Hold a stable SQLite snapshot across related read statements."""
 
-    def save_idempotent_response(self, key: str, response: Mapping[str, Any], created_at: str) -> None:
+        savepoint = f"worklog_read_{uuid.uuid4().hex}"
+        self._connection.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield
+        except Exception:
+            self._connection.execute(f"ROLLBACK TO {savepoint}")
+            self._connection.execute(f"RELEASE {savepoint}")
+            raise
+        else:
+            self._connection.execute(f"RELEASE {savepoint}")
+
+    def get_idempotent_response(
+        self,
+        key: str,
+        request_fingerprint: str | None = None,
+    ) -> dict[str, Any] | None:
+        row = self._connection.execute(
+            "SELECT response_json, request_fingerprint FROM idempotency_keys "
+            "WHERE idempotency_key = ?",
+            (key,),
+        ).fetchone()
+        if not row:
+            return None
+        stored_fingerprint = row[1]
+        if request_fingerprint is not None and stored_fingerprint != request_fingerprint:
+            raise ConflictError(
+                "Idempotency key was already used for a different request",
+                code="idempotency_conflict",
+            )
+        return json.loads(row[0])
+
+    def save_idempotent_response(
+        self,
+        key: str,
+        response: Mapping[str, Any],
+        created_at: str,
+        request_fingerprint: str | None = None,
+    ) -> None:
         self._connection.execute(
-            "INSERT INTO idempotency_keys(idempotency_key, response_json, created_at) VALUES (?, ?, ?)",
-            (key, json.dumps(response, sort_keys=True, separators=(",", ":")), created_at),
+            "INSERT INTO idempotency_keys("
+            "idempotency_key, response_json, created_at, request_fingerprint"
+            ") VALUES (?, ?, ?, ?)",
+            (
+                key,
+                json.dumps(response, sort_keys=True, separators=(",", ":")),
+                created_at,
+                request_fingerprint,
+            ),
         )
 
     def get_record(self, record_id: str) -> dict[str, Any] | None:
@@ -84,6 +128,13 @@ class SQLiteRepository:
     def next_revision_number(self, record_id: str) -> int:
         row = self._connection.execute(
             "SELECT COALESCE(MAX(revision_number), 0) + 1 FROM record_revisions WHERE record_id = ?", (record_id,)
+        ).fetchone()
+        return int(row[0])
+
+    def current_revision_number(self, record_id: str) -> int:
+        row = self._connection.execute(
+            "SELECT COALESCE(MAX(revision_number), 0) FROM record_revisions WHERE record_id = ?",
+            (record_id,),
         ).fetchone()
         return int(row[0])
 
@@ -291,7 +342,7 @@ class SQLiteRepository:
 
     def project_exists(self, project_id: str) -> bool:
         return self._connection.execute(
-            "SELECT 1 FROM projects WHERE id = ? AND status != 'merged'", (project_id,)
+            "SELECT 1 FROM projects WHERE id = ? AND status = 'active'", (project_id,)
         ).fetchone() is not None
 
     def insert_project(self, values: Mapping[str, Any]) -> None:
@@ -393,6 +444,15 @@ class SQLiteRepository:
             "UPDATE workstreams SET project_id = ?, updated_at = ? WHERE project_id = ?",
             (target_id, now, source_id),
         )
+        self._connection.execute(
+            "DELETE FROM workstream_projects WHERE project_id = ? AND workstream_id IN "
+            "(SELECT workstream_id FROM workstream_projects WHERE project_id = ?)",
+            (source_id, target_id),
+        )
+        self._connection.execute(
+            "UPDATE workstream_projects SET project_id = ?, added_at = ? WHERE project_id = ?",
+            (target_id, now, source_id),
+        )
 
     def insert_project_locator(self, values: Mapping[str, Any]) -> None:
         columns = tuple(values)
@@ -411,14 +471,16 @@ class SQLiteRepository:
         )
         return cursor.rowcount > 0
 
-    def list_projects(self, *, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_projects(
+        self, *, status: str | None = None, limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM projects"
         parameters: list[Any] = []
         if status:
             sql += " WHERE status = ?"
             parameters.append(status)
-        sql += " ORDER BY display_name, id LIMIT ?"
-        parameters.append(limit)
+        sql += " ORDER BY display_name, id LIMIT ? OFFSET ?"
+        parameters.extend((limit, offset))
         return [dict(row) for row in self._connection.execute(sql, parameters)]
 
     def find_projects_by_name(self, normalized_name: str) -> list[dict[str, Any]]:
@@ -513,7 +575,7 @@ class SQLiteRepository:
 
     def workstream_exists(self, workstream_id: str) -> bool:
         return self._connection.execute(
-            "SELECT 1 FROM workstreams WHERE id = ? AND status != 'archived'",
+            "SELECT 1 FROM workstreams WHERE id = ? AND status = 'active'",
             (workstream_id,),
         ).fetchone() is not None
 
@@ -531,6 +593,94 @@ class SQLiteRepository:
             f"UPDATE workstreams SET {assignments} WHERE id = ?",  # noqa: S608
             (*values.values(), workstream_id),
         )
+
+    def list_workstream_projects(self, workstream_id: str) -> list[dict[str, Any]]:
+        return [
+            dict(row)
+            for row in self._connection.execute(
+                "SELECT wp.*, p.display_name, p.status AS project_status "
+                "FROM workstream_projects wp JOIN projects p ON p.id = wp.project_id "
+                "WHERE wp.workstream_id = ? ORDER BY p.display_name, p.id",
+                (workstream_id,),
+            )
+        ]
+
+    def replace_workstream_projects(
+        self,
+        workstream_id: str,
+        project_ids: Sequence[str],
+        *,
+        added_at: str,
+    ) -> None:
+        self._connection.execute(
+            "DELETE FROM workstream_projects WHERE workstream_id = ?", (workstream_id,)
+        )
+        self._connection.executemany(
+            "INSERT INTO workstream_projects(workstream_id, project_id, added_at) "
+            "VALUES (?, ?, ?)",
+            [(workstream_id, project_id, added_at) for project_id in project_ids],
+        )
+
+    def project_ids_for_workstreams(self, workstream_ids: Sequence[str]) -> dict[str, set[str]]:
+        if not workstream_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in workstream_ids)
+        rows = self._connection.execute(
+            "SELECT wp.workstream_id, wp.project_id FROM workstream_projects wp "
+            "JOIN projects p ON p.id = wp.project_id "
+            f"WHERE wp.workstream_id IN ({placeholders}) AND p.status = 'active'",
+            tuple(workstream_ids),
+        )
+        output = {workstream_id: set() for workstream_id in workstream_ids}
+        for row in rows:
+            output[str(row[0])].add(str(row[1]))
+        return output
+
+    def record_ids_affected_by_project(self, project_id: str) -> list[str]:
+        rows = self._connection.execute(
+            "SELECT DISTINCT record_id FROM ("
+            "SELECT rp.record_id FROM record_projects rp WHERE rp.project_id = ? "
+            "UNION ALL "
+            "SELECT rw.record_id FROM record_workstreams rw "
+            "JOIN workstream_projects wp ON wp.workstream_id = rw.workstream_id "
+            "WHERE wp.project_id = ?) ORDER BY record_id",
+            (project_id, project_id),
+        )
+        return [str(row[0]) for row in rows]
+
+    def record_ids_for_workstream(self, workstream_id: str) -> list[str]:
+        return [
+            str(row[0])
+            for row in self._connection.execute(
+                "SELECT record_id FROM record_workstreams WHERE workstream_id = ? "
+                "ORDER BY record_id",
+                (workstream_id,),
+            )
+        ]
+
+    def membership_conflicts(self) -> list[dict[str, Any]]:
+        rows = self._connection.execute(
+            """
+            SELECT rw.record_id, rw.workstream_id
+            FROM record_workstreams rw
+            JOIN workstreams w ON w.id = rw.workstream_id
+            WHERE w.status = 'active'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM record_projects rp
+                JOIN projects rp_project ON rp_project.id = rp.project_id
+                JOIN workstream_projects wp
+                  ON wp.workstream_id = rw.workstream_id
+                 AND wp.project_id = rp.project_id
+                JOIN projects ws_project ON ws_project.id = wp.project_id
+                WHERE rp.record_id = rw.record_id
+                  AND rp_project.status = 'active'
+                  AND ws_project.status = 'active'
+              )
+            ORDER BY rw.record_id, rw.workstream_id
+            """
+        )
+        return [dict(row) for row in rows]
 
     def insert_workstream_alias(self, values: Mapping[str, Any]) -> bool:
         columns = tuple(values)
@@ -561,7 +711,10 @@ class SQLiteRepository:
         parameters: list[Any] = [normalized_name, normalized_name]
         project_clause = ""
         if project_id:
-            project_clause = " AND w.project_id = ?"
+            project_clause = (
+                " AND EXISTS (SELECT 1 FROM workstream_projects wp "
+                "WHERE wp.workstream_id = w.id AND wp.project_id = ?)"
+            )
             parameters.append(project_id)
         rows = self._connection.execute(
             "SELECT DISTINCT w.* FROM workstreams w "
@@ -615,11 +768,15 @@ class SQLiteRepository:
         project_id: str | None = None,
         status: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
         if project_id:
-            clauses.append("project_id = ?")
+            clauses.append(
+                "EXISTS (SELECT 1 FROM workstream_projects wp "
+                "WHERE wp.workstream_id = workstreams.id AND wp.project_id = ?)"
+            )
             parameters.append(project_id)
         if status:
             clauses.append("status = ?")
@@ -627,8 +784,8 @@ class SQLiteRepository:
         sql = "SELECT * FROM workstreams"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY display_name, id LIMIT ?"
-        parameters.append(limit)
+        sql += " ORDER BY display_name, id LIMIT ? OFFSET ?"
+        parameters.extend((limit, offset))
         return [dict(row) for row in self._connection.execute(sql, parameters)]
 
     def list_workstream_aliases(self, workstream_id: str) -> list[dict[str, Any]]:
@@ -746,10 +903,13 @@ class SQLiteRepository:
         ).fetchone()
         return dict(row) if row else None
 
-    def list_project_proposals(self, *, status: str = "pending", limit: int = 100) -> list[dict[str, Any]]:
+    def list_project_proposals(
+        self, *, status: str = "pending", limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
         rows = self._connection.execute(
-            "SELECT * FROM project_proposals WHERE status = ? ORDER BY created_at, proposal_id LIMIT ?",
-            (status, limit),
+            "SELECT * FROM project_proposals WHERE status = ? "
+            "ORDER BY created_at, proposal_id LIMIT ? OFFSET ?",
+            (status, limit, offset),
         )
         return [dict(row) for row in rows]
 
@@ -761,13 +921,22 @@ class SQLiteRepository:
         reviewed_at: str,
         resolved_project_id: str | None = None,
         rejection_reason: str | None = None,
+        decision_reason: str | None = None,
     ) -> None:
         self._connection.execute(
             """
             UPDATE project_proposals SET status = ?, reviewed_at = ?, resolved_project_id = ?,
-                rejection_reason = ? WHERE proposal_id = ?
+                rejection_reason = ?, decision_reason = ?, revision = revision + 1
+            WHERE proposal_id = ?
             """,
-            (status, reviewed_at, resolved_project_id, rejection_reason, proposal_id),
+            (
+                status,
+                reviewed_at,
+                resolved_project_id,
+                rejection_reason,
+                decision_reason,
+                proposal_id,
+            ),
         )
 
     def insert_workstream_proposal(self, values: Mapping[str, Any]) -> None:
@@ -789,11 +958,12 @@ class SQLiteRepository:
         *,
         status: str = "pending",
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         rows = self._connection.execute(
             "SELECT * FROM workstream_proposals WHERE status = ? "
-            "ORDER BY created_at, proposal_id LIMIT ?",
-            (status, limit),
+            "ORDER BY created_at, proposal_id LIMIT ? OFFSET ?",
+            (status, limit, offset),
         )
         return [dict(row) for row in rows]
 
@@ -805,15 +975,18 @@ class SQLiteRepository:
         reviewed_at: str,
         resolved_workstream_id: str | None = None,
         rejection_reason: str | None = None,
+        decision_reason: str | None = None,
     ) -> None:
         self._connection.execute(
             "UPDATE workstream_proposals SET status = ?, reviewed_at = ?, "
-            "resolved_workstream_id = ?, rejection_reason = ? WHERE proposal_id = ?",
+            "resolved_workstream_id = ?, rejection_reason = ?, decision_reason = ?, "
+            "revision = revision + 1 WHERE proposal_id = ?",
             (
                 status,
                 reviewed_at,
                 resolved_workstream_id,
                 rejection_reason,
+                decision_reason,
                 proposal_id,
             ),
         )
@@ -1026,18 +1199,44 @@ class SQLiteRepository:
         row = self._connection.execute("SELECT * FROM pending_captures WHERE pending_id = ?", (pending_id,)).fetchone()
         return dict(row) if row else None
 
-    def list_pending(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+    def list_pending(
+        self, *, status: str = "pending", limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
         rows = self._connection.execute(
-            "SELECT * FROM pending_captures WHERE status = 'pending' "
+            "SELECT * FROM pending_captures WHERE status = ? "
             "ORDER BY created_at, pending_id LIMIT ? OFFSET ?",
-            (limit, offset),
+            (status, limit, offset),
         )
         return [dict(row) for row in rows]
 
-    def resolve_pending(self, pending_id: str, status: str, resolved_at: str) -> None:
+    def resolve_pending(
+        self,
+        pending_id: str,
+        status: str,
+        resolved_at: str,
+        *,
+        reason: str | None = None,
+        actor: str | None = None,
+        record_id: str | None = None,
+        resolution_fingerprint: str | None = None,
+        resolution_response: Mapping[str, Any] | None = None,
+    ) -> None:
         self._connection.execute(
-            "UPDATE pending_captures SET status = ?, resolved_at = ? WHERE pending_id = ?",
-            (status, resolved_at, pending_id),
+            "UPDATE pending_captures SET status = ?, resolved_at = ?, revision = revision + 1, "
+            "disposition_reason = ?, disposition_actor = ?, resolved_record_id = ?, "
+            "resolution_fingerprint = ?, resolution_response_json = ? WHERE pending_id = ?",
+            (
+                status,
+                resolved_at,
+                reason,
+                actor,
+                record_id,
+                resolution_fingerprint,
+                json.dumps(resolution_response, sort_keys=True, separators=(",", ":"))
+                if resolution_response is not None
+                else None,
+                pending_id,
+            ),
         )
 
     def insert_change(self, values: Mapping[str, Any]) -> None:
@@ -1065,6 +1264,8 @@ class SQLiteRepository:
         entity_types: Sequence[str],
         entity_ids: Sequence[str],
         limit: int,
+        before_time: str | None = None,
+        before_change_id: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
@@ -1075,6 +1276,13 @@ class SQLiteRepository:
             else:
                 clauses.append("occurred_at >= ?")
                 parameters.append(after_time)
+        if before_time:
+            if before_change_id:
+                clauses.append("(occurred_at < ? OR (occurred_at = ? AND change_id <= ?))")
+                parameters.extend((before_time, before_time, before_change_id))
+            else:
+                clauses.append("occurred_at <= ?")
+                parameters.append(before_time)
         if entity_types:
             placeholders = ", ".join("?" for _ in entity_types)
             clauses.append(f"entity_type IN ({placeholders})")
@@ -1090,12 +1298,20 @@ class SQLiteRepository:
         parameters.append(limit)
         return [dict(row) for row in self._connection.execute(sql, parameters)]
 
+    def journal_watermark(self) -> tuple[str, str] | None:
+        row = self._connection.execute(
+            "SELECT occurred_at, change_id FROM changes "
+            "ORDER BY occurred_at DESC, change_id DESC LIMIT 1"
+        ).fetchone()
+        return (str(row[0]), str(row[1])) if row else None
+
     def portfolio(
         self,
         *,
         project_id: str | None,
         workstream_id: str | None,
         attention_limit: int,
+        attention_offset: int = 0,
     ) -> dict[str, Any]:
         clauses = ["r.deleted_at IS NULL"]
         parameters: list[Any] = []
@@ -1121,16 +1337,18 @@ class SQLiteRepository:
                 parameters,
             )
         ]
-        attention_parameters = [*parameters, attention_limit]
-        attention = [
+        attention_parameters = [*parameters, attention_limit + 1, attention_offset]
+        attention_rows = [
             dict(row)
             for row in self._connection.execute(
                 f"SELECT r.* FROM records r WHERE {where} "  # noqa: S608
                 "AND r.type_status IN ('blocked', 'partial', 'inconclusive', 'proposed') "
-                "ORDER BY r.updated_at DESC, r.id LIMIT ?",
+                "ORDER BY r.updated_at DESC, r.id LIMIT ? OFFSET ?",
                 attention_parameters,
             )
         ]
+        attention_has_more = len(attention_rows) > attention_limit
+        attention = attention_rows[:attention_limit]
         pending_clauses = ["status = 'pending'"]
         pending_parameters: list[Any] = []
         if project_id:
@@ -1153,7 +1371,12 @@ class SQLiteRepository:
                 pending_parameters,
             ).fetchone()[0]
         )
-        return {"groups": groups, "attention": attention, "pending_count": pending_count}
+        return {
+            "groups": groups,
+            "attention": attention,
+            "attention_has_more": attention_has_more,
+            "pending_count": pending_count,
+        }
 
     def counts(self) -> dict[str, int]:
         return {

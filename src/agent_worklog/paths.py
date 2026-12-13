@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import ValidationError
+from .errors import AuthorityError, ValidationError
 
 
 APP_NAME = "agent-worklog"
@@ -69,13 +69,27 @@ def resolve_paths(*, data_dir: str | None = None, database: str | None = None) -
 
 def load_or_create_device_id(paths: ApplicationPaths) -> str:
     if paths.device_file.is_file():
+        if os.name != "nt" and paths.device_file.stat().st_mode & 0o077:
+            raise AuthorityError(
+                f"Device identity permissions are not owner-private: {paths.device_file}",
+                code="unsafe_storage_permissions",
+                details={"path": str(paths.device_file), "required": "0600"},
+            )
         data = json.loads(paths.device_file.read_text(encoding="utf-8"))
         device_id = data.get("device_id")
         if isinstance(device_id, str) and device_id:
             return device_id
         raise ValidationError(f"Invalid device identity file: {paths.device_file}")
 
-    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    if paths.state_dir.exists():
+        if os.name != "nt" and paths.state_dir.stat().st_mode & 0o077:
+            raise AuthorityError(
+                f"State directory permissions are not owner-private: {paths.state_dir}",
+                code="unsafe_storage_permissions",
+                details={"path": str(paths.state_dir), "required": "0700"},
+            )
+    else:
+        paths.state_dir.mkdir(mode=0o700, parents=True)
     device_id = f"device-{uuid.uuid4()}"
     temporary = paths.device_file.with_suffix(".tmp")
     temporary.write_text(json.dumps({"device_id": device_id}, indent=2) + "\n", encoding="utf-8")

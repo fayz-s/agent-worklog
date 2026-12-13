@@ -82,27 +82,53 @@ class WorkstreamMembershipInput(ProjectContractModel):
     role: WorkstreamRole = "related"
 
 
+class MembershipRepairInput(ProjectContractModel):
+    record_id: str
+    expected_revision: int = Field(ge=1)
+    project_memberships: list[ProjectMembershipInput]
+    workstream_memberships: list[WorkstreamMembershipInput]
+
+
 class WorkstreamRegistrationInput(ProjectContractModel):
     workstream_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
-    project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
+    project_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,99}$")
+    project_ids: list[str] = Field(default_factory=list)
     display_name: str = Field(min_length=1, max_length=300)
-    summary: str = Field(default="", max_length=2000)
-    status: MutableWorkstreamStatus = "active"
-    aliases: list[WorkstreamAliasInput | str] = Field(default_factory=list, max_length=100)
+    summary: str = ""
+    status: Literal["active"] = "active"
+    aliases: list[WorkstreamAliasInput | str] = Field(default_factory=list)
     registration_authority: str = Field(min_length=1, max_length=500)
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def validate_projects(self) -> "WorkstreamRegistrationInput":
+        project_ids = list(self.project_ids)
+        if self.project_id:
+            if project_ids and self.project_id not in project_ids:
+                raise ValueError("project_id must agree with project_ids")
+            if not project_ids:
+                project_ids = [self.project_id]
+        if not project_ids:
+            raise ValueError("Workstream registration requires at least one project")
+        if len(project_ids) != len(set(project_ids)):
+            raise ValueError("project_ids cannot contain duplicates")
+        self.project_ids = project_ids
+        self.project_id = project_ids[0]
+        return self
 
 
 class ProjectRegistrationInput(ProjectContractModel):
     project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
     display_name: str = Field(min_length=1, max_length=300)
-    summary: str = Field(default="", max_length=2000)
-    status: ProjectStatus = "active"
+    summary: str = ""
+    status: Literal["active"] = "active"
     existence_basis: ExistenceBasis
     project_created_at: datetime | None = None
-    aliases: list[ProjectAliasInput] = Field(default_factory=list, max_length=100)
-    locators: list[ProjectLocatorInput] = Field(default_factory=list, max_length=100)
-    evidence: list[ProjectEvidenceInput] = Field(default_factory=list, max_length=100)
+    aliases: list[ProjectAliasInput] = Field(default_factory=list)
+    locators: list[ProjectLocatorInput] = Field(default_factory=list)
+    evidence: list[ProjectEvidenceInput] = Field(default_factory=list)
     registration_authority: str = Field(min_length=1, max_length=500)
+    reason: str | None = None
 
     @model_validator(mode="after")
     def validate_evidence(self) -> "ProjectRegistrationInput":
@@ -116,14 +142,14 @@ class ProjectRegistrationInput(ProjectContractModel):
 class ProjectProposalInput(ProjectContractModel):
     suggested_project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
     display_name: str = Field(min_length=1, max_length=300)
-    summary: str = Field(default="", max_length=2000)
+    summary: str = ""
     existence_basis: ExistenceBasis
     confidence: float = Field(ge=0, le=1)
-    rationale: str = Field(min_length=1, max_length=2000)
-    aliases: list[ProjectAliasInput] = Field(default_factory=list, max_length=100)
-    locators: list[ProjectLocatorInput] = Field(default_factory=list, max_length=100)
-    evidence: list[ProjectEvidenceInput] = Field(default_factory=list, max_length=100)
-    affected_record_ids: list[str] = Field(default_factory=list, max_length=1000)
+    rationale: str = Field(min_length=1)
+    aliases: list[ProjectAliasInput] = Field(default_factory=list)
+    locators: list[ProjectLocatorInput] = Field(default_factory=list)
+    evidence: list[ProjectEvidenceInput] = Field(default_factory=list)
+    affected_record_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectResolveInput(ProjectContractModel):
@@ -146,14 +172,25 @@ class ProjectApprovalInput(ProjectContractModel):
     display_name: str | None = Field(default=None, min_length=1, max_length=300)
     existence_basis: ExistenceBasis | None = None
     registration_authority: str = Field(min_length=1, max_length=500)
+    expected_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_state: Literal["pending"]
+    reason: str = Field(min_length=1)
+
+
+class ProposalRejectionInput(ProjectContractModel):
+    reason: str = Field(min_length=1)
+    expected_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_state: Literal["pending"]
 
 
 class ProjectUpdateInput(ProjectContractModel):
+    expected_revision: int = Field(ge=1)
     display_name: str | None = Field(default=None, min_length=1, max_length=300)
-    summary: str | None = Field(default=None, max_length=2000)
+    summary: str | None = None
     status: MutableProjectStatus | None = None
-    aliases: list[ProjectAliasInput] | None = Field(default=None, max_length=100)
-    correction_reason: str = Field(min_length=1, max_length=1000)
+    aliases: list[ProjectAliasInput] | None = None
+    correction_reason: str = Field(min_length=1)
+    membership_repairs: list[MembershipRepairInput] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_changes(self) -> "ProjectUpdateInput":
@@ -167,8 +204,11 @@ class ProjectUpdateInput(ProjectContractModel):
 
 class ProjectMergeInput(ProjectContractModel):
     target_project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
-    rationale: str = Field(min_length=1, max_length=1000)
+    rationale: str = Field(min_length=1)
     merge_authority: str = Field(min_length=1, max_length=500)
+    expected_source_revision: int = Field(ge=1)
+    expected_target_revision: int = Field(ge=1)
+    membership_repairs: list[MembershipRepairInput] = Field(default_factory=list)
 
 
 class WorkstreamResolveInput(ProjectContractModel):
@@ -185,13 +225,30 @@ class WorkstreamResolveInput(ProjectContractModel):
 
 class WorkstreamProposalInput(ProjectContractModel):
     suggested_workstream_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
-    project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
+    project_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,99}$")
+    project_ids: list[str] = Field(default_factory=list)
     display_name: str = Field(min_length=1, max_length=300)
-    summary: str = Field(default="", max_length=2000)
+    summary: str = ""
     confidence: float = Field(ge=0, le=1)
-    rationale: str = Field(min_length=1, max_length=2000)
-    aliases: list[WorkstreamAliasInput | str] = Field(default_factory=list, max_length=100)
-    affected_record_ids: list[str] = Field(default_factory=list, max_length=1000)
+    rationale: str = Field(min_length=1)
+    aliases: list[WorkstreamAliasInput | str] = Field(default_factory=list)
+    affected_record_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_projects(self) -> "WorkstreamProposalInput":
+        project_ids = list(self.project_ids)
+        if self.project_id:
+            if project_ids and self.project_id not in project_ids:
+                raise ValueError("project_id must agree with project_ids")
+            if not project_ids:
+                project_ids = [self.project_id]
+        if not project_ids:
+            raise ValueError("Workstream proposals require at least one project")
+        if len(project_ids) != len(set(project_ids)):
+            raise ValueError("project_ids cannot contain duplicates")
+        self.project_ids = project_ids
+        self.project_id = project_ids[0]
+        return self
 
 
 class WorkstreamApprovalInput(ProjectContractModel):
@@ -199,20 +256,27 @@ class WorkstreamApprovalInput(ProjectContractModel):
     project_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{1,99}$")
     display_name: str | None = Field(default=None, min_length=1, max_length=300)
     registration_authority: str = Field(min_length=1, max_length=500)
+    project_ids: list[str] | None = None
+    expected_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_state: Literal["pending"]
+    reason: str = Field(min_length=1)
 
 
 class WorkstreamUpdateInput(ProjectContractModel):
+    expected_revision: int = Field(ge=1)
     display_name: str | None = Field(default=None, min_length=1, max_length=300)
-    summary: str | None = Field(default=None, max_length=2000)
+    summary: str | None = None
     status: MutableWorkstreamStatus | None = None
-    aliases: list[WorkstreamAliasInput | str] | None = Field(default=None, max_length=100)
-    correction_reason: str = Field(min_length=1, max_length=1000)
+    aliases: list[WorkstreamAliasInput | str] | None = None
+    project_ids: list[str] | None = None
+    correction_reason: str = Field(min_length=1)
+    membership_repairs: list[MembershipRepairInput] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_changes(self) -> "WorkstreamUpdateInput":
         if not any(
             field in self.model_fields_set
-            for field in ("display_name", "summary", "status", "aliases")
+            for field in ("display_name", "summary", "status", "aliases", "project_ids")
         ):
             raise ValueError("Workstream update requires at least one changed field")
         return self
@@ -220,5 +284,9 @@ class WorkstreamUpdateInput(ProjectContractModel):
 
 class WorkstreamMergeInput(ProjectContractModel):
     target_workstream_id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,99}$")
-    rationale: str = Field(min_length=1, max_length=1000)
+    rationale: str = Field(min_length=1)
     merge_authority: str = Field(min_length=1, max_length=500)
+    expected_source_revision: int = Field(ge=1)
+    expected_target_revision: int = Field(ge=1)
+    project_ids: list[str] | None = None
+    membership_repairs: list[MembershipRepairInput] = Field(default_factory=list)
