@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
@@ -25,8 +24,7 @@ RelationshipType = Literal[
     "continues",
 ]
 RelationshipDirection = Literal["outgoing", "incoming", "either"]
-DelegationListItem = Annotated[str, Field(min_length=1, max_length=4000)]
-MAX_EXPECTED_RESULT_CONTRACT_CHARS = 20_000
+DelegationListItem = Annotated[str, Field(min_length=1)]
 
 
 class ContractModel(BaseModel):
@@ -34,92 +32,73 @@ class ContractModel(BaseModel):
 
 
 class DecisionAlternative(ContractModel):
-    option: str = Field(min_length=1, max_length=1000)
-    rejection_rationale: str | None = Field(default=None, max_length=2000)
+    option: str = Field(min_length=1)
+    rejection_rationale: str | None = None
 
 
 class DecisionPayload(ContractModel):
-    context: str | None = Field(default=None, max_length=4000)
-    decision: str = Field(min_length=1, max_length=4000)
-    rationale: str | None = Field(default=None, max_length=4000)
+    context: str | None = None
+    decision: str = Field(min_length=1)
+    rationale: str | None = None
     alternatives: list[DecisionAlternative | str] = Field(default_factory=list)
     consequences: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
-    decision_authority: str | None = Field(default=None, max_length=500)
+    decision_authority: str | None = None
     decided_at: datetime | None = None
 
 
 class DelegationInput(ContractModel):
-    task_id: str = Field(min_length=1, max_length=300)
-    delegated_by: str = Field(min_length=1, max_length=500)
-    assigned_to: str = Field(min_length=1, max_length=500)
-    acceptance_conditions: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    owned_resources: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    allowed_actions: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    forbidden_actions: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    dependency_ids: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    governing_decision_ids: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    input_refs: list[DelegationListItem] = Field(default_factory=list, max_length=100)
-    stop_conditions: list[DelegationListItem] = Field(default_factory=list, max_length=100)
+    task_id: str = Field(min_length=1)
+    delegated_by: str = Field(min_length=1)
+    assigned_to: str = Field(min_length=1)
+    acceptance_conditions: list[DelegationListItem] = Field(default_factory=list)
+    owned_resources: list[DelegationListItem] = Field(default_factory=list)
+    allowed_actions: list[DelegationListItem] = Field(default_factory=list)
+    forbidden_actions: list[DelegationListItem] = Field(default_factory=list)
+    dependency_ids: list[DelegationListItem] = Field(default_factory=list)
+    governing_decision_ids: list[DelegationListItem] = Field(default_factory=list)
+    input_refs: list[DelegationListItem] = Field(default_factory=list)
+    stop_conditions: list[DelegationListItem] = Field(default_factory=list)
     expected_result_contract: dict[str, Any] | str = Field(default_factory=dict)
     parent_handoff_at: datetime | None = None
     child_handoff_at: datetime | None = None
 
-    @model_validator(mode="after")
-    def validate_expected_result_contract_size(self) -> "DelegationInput":
-        try:
-            rendered = json.dumps(
-                self.expected_result_contract,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError("expected_result_contract must be JSON-serializable") from exc
-        if len(rendered) > MAX_EXPECTED_RESULT_CONTRACT_CHARS:
-            raise ValueError(
-                "expected_result_contract must serialize to at most "
-                f"{MAX_EXPECTED_RESULT_CONTRACT_CHARS} characters"
-            )
-        return self
-
-
 class InvestigationPayload(ContractModel):
-    question: str = Field(min_length=1, max_length=4000)
-    scope_included: str | None = Field(default=None, max_length=4000)
-    scope_excluded: str | None = Field(default=None, max_length=4000)
-    method_summary: str | None = Field(default=None, max_length=4000)
-    conclusion: str | None = Field(default=None, max_length=4000)
-    confidence: str | None = Field(default=None, max_length=200)
+    question: str = Field(min_length=1)
+    scope_included: str | None = None
+    scope_excluded: str | None = None
+    method_summary: str | None = None
+    conclusion: str | None = None
+    confidence: str | None = None
     limitations: list[str] = Field(default_factory=list)
     unresolved_questions: list[str] = Field(default_factory=list)
     delegation: DelegationInput | None = None
 
 
 class WorkItemPayload(ContractModel):
-    objective: str = Field(min_length=1, max_length=4000)
-    scope_included: str | None = Field(default=None, max_length=4000)
-    scope_excluded: str | None = Field(default=None, max_length=4000)
-    actions_summary: str | None = Field(default=None, max_length=4000)
-    result: str | None = Field(default=None, max_length=4000)
-    remaining_work: str | None = Field(default=None, max_length=4000)
+    objective: str = Field(min_length=1)
+    scope_included: str | None = None
+    scope_excluded: str | None = None
+    actions_summary: str | None = None
+    result: str | None = None
+    remaining_work: str | None = None
     delegation: DelegationInput | None = None
 
 
 class EventInput(ContractModel):
     event_type: str = Field(alias="type", pattern=r"^[a-z][a-z0-9_-]*$")
     occurred_at: datetime | None = None
-    summary: str = Field(min_length=1, max_length=2000)
+    summary: str = Field(min_length=1)
     payload: dict[str, Any] = Field(default_factory=dict)
     idempotency_key: str | None = Field(default=None, max_length=300)
 
 
 class LinkInput(ContractModel):
     link_type: str = Field(alias="type", pattern=r"^[a-z][a-z0-9_-]*$")
-    target: str = Field(min_length=1, max_length=4000)
-    label: str | None = Field(default=None, max_length=500)
-    version_or_digest: str | None = Field(default=None, max_length=500)
-    role: str | None = Field(default=None, max_length=100)
+    target: str = Field(min_length=1)
+    label: str | None = None
+    version_or_digest: str | None = None
+    role: str | None = None
 
 
 class RelationshipInput(ContractModel):
@@ -129,35 +108,47 @@ class RelationshipInput(ContractModel):
 
 
 class CheckpointInput(ContractModel):
+    action: Literal["create", "update", "pending"] | None = None
     record_id: str | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
     record_type: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]*$")
-    title: str | None = Field(default=None, min_length=1, max_length=300)
-    summary: str | None = Field(default=None, max_length=2000)
+    title: str | None = Field(default=None, min_length=1)
+    summary: str | None = None
     project_id: str | None = Field(default=None, max_length=200)
     project_memberships: list[ProjectMembershipInput] | None = None
     workstream_id: str | None = Field(default=None, max_length=200)
     workstream_memberships: list[WorkstreamMembershipInput] | None = None
-    facets: list[str] | None = Field(default=None, max_length=100)
-    aliases: list[str] | None = Field(default=None, max_length=100)
+    facets: list[str] | None = None
+    aliases: list[str] | None = None
     status: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]*$")
     started_at: datetime | None = None
     parent_record_id: str | None = None
     payload: dict[str, Any] | None = None
     payload_patch: dict[str, Any] | None = None
-    correction_reason: str | None = Field(default=None, max_length=1000)
+    correction_reason: str | None = None
+    reopen_reason: str | None = None
     events: list[EventInput] = Field(default_factory=list)
     links: list[LinkInput] = Field(default_factory=list)
     relationships: list[RelationshipInput] = Field(default_factory=list)
     pending: bool = False
-    pending_reason: str | None = Field(default=None, max_length=1000)
-    candidates: list[str] = Field(default_factory=list, max_length=1000)
+    pending_reason: str | None = None
+    candidates: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_payload_mode(self) -> "CheckpointInput":
         if self.payload is not None and self.payload_patch is not None:
             raise ValueError("payload and payload_patch are mutually exclusive")
-        if self.pending and not self.pending_reason:
+        action = self.action or ("pending" if self.pending else "update" if self.record_id else "create")
+        self.action = action
+        self.pending = action == "pending"
+        if action == "pending" and not self.pending_reason:
             raise ValueError("pending checkpoints require pending_reason")
+        if action == "create" and self.record_id:
+            raise ValueError("create checkpoints cannot provide record_id")
+        if action == "update" and not self.record_id:
+            raise ValueError("update checkpoints require record_id")
+        if action == "update" and self.expected_revision is None:
+            raise ValueError("update checkpoints require expected_revision")
         if self.project_id is not None and self.project_memberships is not None:
             raise ValueError("project_id and project_memberships are mutually exclusive")
         if self.project_memberships is not None:
@@ -222,7 +213,6 @@ class QueryInput(ContractModel):
     basis: Literal["started", "closed", "updated"] = "updated"
     limit: int = Field(default=10, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
-    max_chars: int | None = Field(default=None, ge=1)
     fields: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -258,7 +248,6 @@ class ChangesInput(ContractModel):
     entity_types: list[str] = Field(default_factory=list, max_length=100)
     entity_ids: list[str] = Field(default_factory=list, max_length=1000)
     limit: int = Field(default=50, ge=1, le=100)
-    max_chars: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_cursor(self) -> "ChangesInput":
@@ -271,12 +260,13 @@ class PortfolioInput(ContractModel):
     project_id: str | None = Field(default=None, max_length=200)
     workstream_id: str | None = Field(default=None, max_length=200)
     attention_limit: int = Field(default=20, ge=1, le=100)
+    attention_offset: int = Field(default=0, ge=0)
 
 
 class PendingResolutionInput(ContractModel):
     record_id: str | None = None
     record_type: str | None = None
-    title: str | None = Field(default=None, min_length=1, max_length=300)
+    title: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def validate_target(self) -> "PendingResolutionInput":
@@ -287,3 +277,28 @@ class PendingResolutionInput(ContractModel):
         if self.record_type and not self.title:
             raise ValueError("Creating a record from pending capture requires title")
         return self
+
+
+class PendingAttachInput(ContractModel):
+    record_id: str
+    expected_pending_revision: int = Field(ge=1)
+    expected_record_revision: int = Field(ge=1)
+    project_memberships: list[ProjectMembershipInput] | None = None
+    workstream_memberships: list[WorkstreamMembershipInput] | None = None
+
+
+class PendingCreateRecordInput(ContractModel):
+    expected_pending_revision: int = Field(ge=1)
+    checkpoint: CheckpointInput
+
+    @model_validator(mode="after")
+    def validate_create(self) -> "PendingCreateRecordInput":
+        if self.checkpoint.action != "create":
+            raise ValueError("pending create-record requires a create checkpoint")
+        return self
+
+
+class PendingDiscardInput(ContractModel):
+    expected_pending_revision: int = Field(ge=1)
+    reason: str = Field(min_length=1)
+    actor: str = Field(min_length=1)

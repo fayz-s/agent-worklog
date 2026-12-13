@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -13,10 +14,14 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .errors import ConflictError, NotFoundError, ValidationError
+from .confirmation import ActionPreview, ConfirmationProvider, require_confirmation
+from .errors import AuthorityError, ConflictError, NotFoundError, ValidationError
 from .models import (
     CheckpointInput,
     ChangesInput,
+    PendingAttachInput,
+    PendingCreateRecordInput,
+    PendingDiscardInput,
     PendingResolutionInput,
     PortfolioInput,
     QueryInput,
@@ -25,6 +30,7 @@ from .models import (
 )
 from .record_types import RecordTypeRegistry, default_registry
 from .project_models import (
+    MembershipRepairInput,
     ProjectApprovalInput,
     ProjectLocatorInput,
     ProjectMergeInput,
@@ -190,6 +196,7 @@ class WorklogService:
         timezone_name: str = "Europe/London",
         default_tree_depth: int = DEFAULT_TREE_DEPTH,
         max_tree_nodes: int = DEFAULT_MAX_TREE_NODES,
+        confirmation_provider: ConfirmationProvider | None = None,
     ) -> None:
         self._repository = repository
         self._device_id = device_id
@@ -197,6 +204,7 @@ class WorklogService:
         self._timezone_name = timezone_name
         self._default_tree_depth = default_tree_depth
         self._max_tree_nodes = max_tree_nodes
+        self._confirmation_provider = confirmation_provider
 
     @property
     def record_types(self) -> tuple[str, ...]:
@@ -207,6 +215,12 @@ class WorklogService:
         value = self._repository.get_setting("max_containment_depth")
         return int(value) if value is not None else DEFAULT_MAX_CONTAINMENT_DEPTH
 
+    def current_record_revision(self, record_id: str) -> int:
+        """Return the optimistic-concurrency revision for one exact record."""
+
+        self._require_record(record_id)
+        return self._repository.current_revision_number(record_id)
+
     def settings(self) -> dict[str, Any]:
         return {
             "max_containment_depth": self.max_containment_depth,
@@ -214,6 +228,70 @@ class WorklogService:
             "default_tree_depth": self._default_tree_depth,
             "max_tree_nodes": self._max_tree_nodes,
         }
+
+    def _require_human(self, preview: ActionPreview) -> str:
+        if self._confirmation_provider is None:
+            raise AuthorityError(
+                "This action requires interactive human confirmation",
+                code="interactive_confirmation_required",
+            )
+        return require_confirmation(self._confirmation_provider, preview).digest
+
+    def _apply_membership_repairs(
+        self,
+        repairs: Sequence[MembershipRepairInput],
+        *,
+        reason: str,
+        agent: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        for repair in repairs:
+            self.checkpoint(
+                CheckpointInput(
+                    action="update",
+                    record_id=repair.record_id,
+                    expected_revision=repair.expected_revision,
+                    project_memberships=repair.project_memberships,
+                    workstream_memberships=repair.workstream_memberships,
+                    correction_reason=reason,
+                ),
+                idempotency_key=None,
+                agent=agent,
+                session_id=session_id,
+            )
+
+    def _assert_membership_invariant(self) -> None:
+        conflicts = self._repository.membership_conflicts()
+        if conflicts:
+            raise ConflictError(
+                "The change would leave records without a qualifying workstream project overlap",
+                code="membership_repair_required",
+                details={"conflicts": conflicts},
+            )
+
+    @staticmethod
+    def _request_fingerprint(operation: str, value: Any) -> str:
+        return hashlib.sha256(
+            canonical_json({"operation": operation, "request": value}).encode("utf-8")
+        ).hexdigest()
+
+    def _idempotent_replay(
+        self, key: str | None, fingerprint: str
+    ) -> dict[str, Any] | None:
+        if not key:
+            return None
+        response = self._repository.get_idempotent_response(key, fingerprint)
+        return None if response is None else {**response, "idempotency_replayed": True}
+
+    def _save_idempotent(
+        self,
+        key: str | None,
+        fingerprint: str,
+        response: Mapping[str, Any],
+        now: str,
+    ) -> None:
+        if key:
+            self._repository.save_idempotent_response(key, response, now, fingerprint)
 
     def set_max_containment_depth(self, value: int) -> dict[str, Any]:
         if value < 1 or value > MAX_CONFIGURABLE_DEPTH:
@@ -233,14 +311,41 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(registration.model_dump(mode="json", exclude_none=True))
+        fingerprint = self._request_fingerprint(
+            "project.register",
+            {
+                "registration": registration.model_dump(mode="json", exclude_none=True),
+                "agent": agent,
+                "session_id": session_id,
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
+        action_digest = self._require_human(
+            ActionPreview(
+                action="register project",
+                subject=registration.project_id,
+                consequences=(
+                    f"Creates the durable project identity {registration.project_id}.",
+                    "The project becomes available for new record and workstream assignments.",
+                ),
+                reason=registration.reason or "Authoritative project registration",
+            )
+        )
         with self._repository.transaction():
-            return self._insert_project(
+            response = self._insert_project(
                 registration,
                 agent=agent,
                 session_id=session_id,
+                action_digest=action_digest,
             )
+            response["idempotency_replayed"] = False
+            self._save_idempotent(idempotency_key, fingerprint, response, utc_now())
+            return response
 
     def _insert_project(
         self,
@@ -248,6 +353,7 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        action_digest: str | None = None,
     ) -> dict[str, Any]:
         if self._repository.get_project(registration.project_id):
             raise ConflictError(f"Project already exists: {registration.project_id}")
@@ -293,6 +399,7 @@ class WorklogService:
                 "registered_by_agent": agent,
                 "registered_by_session": session_id,
                 "registered_on_device": self._device_id,
+                "revision": 1,
             }
         )
         aliases = [
@@ -355,6 +462,10 @@ class WorklogService:
                         "registration_authority": registration.registration_authority,
                     }
                 ),
+                "actor": registration.registration_authority,
+                "session_id": session_id,
+                "reason": registration.reason,
+                "action_digest": action_digest,
             }
         )
         return {
@@ -366,22 +477,67 @@ class WorklogService:
     def get_project(self, project_id: str) -> dict[str, Any]:
         return self._project_detail(project_id)
 
-    def list_projects(self, *, status: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def list_projects(
+        self, *, status: str | None = None, limit: int = 100, offset: int = 0
+    ) -> dict[str, Any]:
+        rows = self._repository.list_projects(
+            status=status, limit=limit + 1, offset=offset
+        )
+        has_more = len(rows) > limit
         projects = [
             self._compact_project(project)
-            for project in self._repository.list_projects(status=status, limit=limit)
+            for project in rows[:limit]
         ]
-        return {"count": len(projects), "limit": limit, "projects": projects}
+        return {
+            "count": len(projects),
+            "limit": limit,
+            "has_more": has_more,
+            "projects": projects,
+        }
 
-    def update_project(self, project_id: str, update: ProjectUpdateInput) -> dict[str, Any]:
+    def update_project(
+        self,
+        project_id: str,
+        update: ProjectUpdateInput,
+        *,
+        agent: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         ensure_no_secret_material(update.model_dump(mode="json", exclude_none=True))
+        fingerprint = self._request_fingerprint(
+            "project.update",
+            {"project_id": project_id, "update": update.model_dump(mode="json")},
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         project = self._repository.get_project(project_id)
         if not project:
             raise NotFoundError(f"Project not found: {project_id}")
         if project["status"] == "merged":
             raise ConflictError("Merged projects cannot be updated")
+        current_revision = int(project["revision"])
+        if update.expected_revision is not None and update.expected_revision != current_revision:
+            raise ConflictError(
+                "Project revision is stale",
+                code="stale_revision",
+                details={"expected": update.expected_revision, "current": current_revision},
+            )
+        affected_records = self._repository.record_ids_affected_by_project(project_id)
+        action_digest = self._require_human(
+            ActionPreview(
+                action="update project",
+                subject=project_id,
+                consequences=(
+                    f"Updates fields: {', '.join(sorted(update.model_fields_set - {'expected_revision', 'membership_repairs'}))}.",
+                    f"May affect {len(affected_records)} record assignment(s): {', '.join(affected_records) or 'none'}.",
+                ),
+                reason=update.correction_reason,
+            )
+        )
         now = utc_now()
-        values: dict[str, Any] = {"updated_at": now}
+        values: dict[str, Any] = {"updated_at": now, "revision": current_revision + 1}
         for field in ("display_name", "summary", "status"):
             if field in update.model_fields_set:
                 values[field] = getattr(update, field)
@@ -396,6 +552,12 @@ class WorklogService:
                 raise ValidationError("Project update repeats a normalized alias")
         change_id = new_id("CHG", now)
         with self._repository.transaction():
+            self._apply_membership_repairs(
+                update.membership_repairs,
+                reason=update.correction_reason,
+                agent=agent,
+                session_id=session_id,
+            )
             self._repository.update_project(project_id, values)
             if aliases is not None:
                 self._repository.replace_project_aliases(
@@ -421,6 +583,7 @@ class WorklogService:
                         "created_at": now,
                     }
                 )
+            self._assert_membership_invariant()
             self._repository.insert_change(
                 {
                     "change_id": change_id,
@@ -431,20 +594,48 @@ class WorklogService:
                     "device_id": self._device_id,
                     "payload_json": canonical_json(
                         {
-                            "fields": sorted(update.model_fields_set - {"correction_reason"}),
+                            "fields": sorted(
+                                update.model_fields_set
+                                - {"correction_reason", "expected_revision", "membership_repairs"}
+                            ),
                             "correction_reason": update.correction_reason,
                         }
                     ),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": update.correction_reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {"result": "updated", "project": self._project_detail(project_id), "change_id": change_id}
+            response = {
+                "result": "updated",
+                "project": self._project_detail(project_id),
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def merge_project(
         self,
         source_project_id: str,
         request: ProjectMergeInput,
+        *,
+        agent: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(request.model_dump(mode="json"))
+        fingerprint = self._request_fingerprint(
+            "project.merge",
+            {
+                "source_project_id": source_project_id,
+                "request": request.model_dump(mode="json"),
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         if source_project_id == request.target_project_id:
             raise ValidationError("A project cannot be merged into itself")
         source = self._repository.get_project(source_project_id)
@@ -457,9 +648,33 @@ class WorklogService:
             raise ConflictError("Source project is already merged")
         if target["status"] == "merged":
             raise ConflictError("Target project is merged; resolve its active successor")
+        source_revision = int(source["revision"])
+        target_revision = int(target["revision"])
+        if request.expected_source_revision not in {None, source_revision}:
+            raise ConflictError("Source project revision is stale", code="stale_revision")
+        if request.expected_target_revision not in {None, target_revision}:
+            raise ConflictError("Target project revision is stale", code="stale_revision")
+        affected_records = self._repository.record_ids_affected_by_project(source_project_id)
+        action_digest = self._require_human(
+            ActionPreview(
+                action="merge project",
+                subject=f"{source_project_id} -> {request.target_project_id}",
+                consequences=(
+                    "The source becomes a terminal tombstone and cannot receive assignments.",
+                    f"Redirects memberships for records: {', '.join(affected_records) or 'none'}.",
+                ),
+                reason=request.rationale,
+            )
+        )
         now = utc_now()
         change_id = new_id("CHG", now)
         with self._repository.transaction():
+            self._apply_membership_repairs(
+                request.membership_repairs,
+                reason=request.rationale,
+                agent=agent,
+                session_id=session_id,
+            )
             self._repository.merge_project(source_project_id, request.target_project_id, now=now)
             self._repository.update_project(
                 source_project_id,
@@ -468,9 +683,14 @@ class WorklogService:
                     "merged_into_project_id": request.target_project_id,
                     "archived_at": now,
                     "updated_at": now,
+                    "revision": source_revision + 1,
                 },
             )
-            self._repository.update_project(request.target_project_id, {"updated_at": now})
+            self._repository.update_project(
+                request.target_project_id,
+                {"updated_at": now, "revision": target_revision + 1},
+            )
+            self._assert_membership_invariant()
             self._repository.insert_change(
                 {
                     "change_id": change_id,
@@ -486,14 +706,21 @@ class WorklogService:
                             "merge_authority": request.merge_authority,
                         }
                     ),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": request.rationale,
+                    "action_digest": action_digest,
                 }
             )
-        return {
-            "result": "merged",
-            "source_project_id": source_project_id,
-            "target": self._project_detail(request.target_project_id),
-            "change_id": change_id,
-        }
+            response = {
+                "result": "merged",
+                "source_project_id": source_project_id,
+                "target": self._project_detail(request.target_project_id),
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def register_workstream(
         self,
@@ -501,12 +728,44 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        confirmed_action_digest: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(registration.model_dump(mode="json", exclude_none=True))
-        if not self._repository.project_exists(registration.project_id):
-            raise ValidationError(f"Project is not registered: {registration.project_id}")
+        fingerprint = self._request_fingerprint(
+            "workstream.register",
+            {
+                "registration": registration.model_dump(mode="json", exclude_none=True),
+                "agent": agent,
+                "session_id": session_id,
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
+        missing_projects = [
+            project_id
+            for project_id in registration.project_ids
+            if not self._repository.project_exists(project_id)
+        ]
+        if missing_projects:
+            raise ValidationError(
+                "Workstream projects must be active and registered",
+                details={"project_ids": missing_projects},
+            )
         if self._repository.get_workstream(registration.workstream_id):
             raise ConflictError(f"Workstream already exists: {registration.workstream_id}")
+        action_digest = confirmed_action_digest or self._require_human(
+            ActionPreview(
+                action="register workstream",
+                subject=registration.workstream_id,
+                consequences=(
+                    f"Creates an active workstream for projects: {', '.join(registration.project_ids)}.",
+                    "The workstream becomes available for new record assignments.",
+                ),
+                reason=registration.reason or "Authoritative workstream registration",
+            )
+        )
         aliases: list[tuple[str, str]] = [(registration.display_name, "name")]
         for alias in registration.aliases:
             if isinstance(alias, str):
@@ -535,7 +794,13 @@ class WorklogService:
                     "registered_by_agent": agent,
                     "registered_by_session": session_id,
                     "registered_on_device": self._device_id,
+                    "revision": 1,
                 }
+            )
+            self._repository.replace_workstream_projects(
+                registration.workstream_id,
+                registration.project_ids,
+                added_at=now,
             )
             for alias, alias_type in aliases:
                 self._repository.insert_workstream_alias(
@@ -557,18 +822,25 @@ class WorklogService:
                     "device_id": self._device_id,
                     "payload_json": canonical_json(
                         {
-                            "project_id": registration.project_id,
+                            "project_ids": registration.project_ids,
                             "display_name": registration.display_name,
                             "registration_authority": registration.registration_authority,
                         }
                     ),
+                    "actor": registration.registration_authority,
+                    "session_id": session_id,
+                    "reason": registration.reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {
-            "result": "registered",
-            "workstream": self.get_workstream(registration.workstream_id),
-            "change_id": change_id,
-        }
+            response = {
+                "result": "registered",
+                "workstream": self.get_workstream(registration.workstream_id),
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def get_workstream(self, workstream_id: str) -> dict[str, Any]:
         workstream = self._repository.get_workstream(workstream_id)
@@ -581,6 +853,7 @@ class WorklogService:
             "registered_by_session": workstream["registered_by_session"],
             "registered_on_device": workstream["registered_on_device"],
             "aliases": self._repository.list_workstream_aliases(workstream_id),
+            "project_memberships": self._repository.list_workstream_projects(workstream_id),
         }
 
     def list_workstreams(
@@ -589,50 +862,94 @@ class WorklogService:
         project_id: str | None = None,
         status: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> dict[str, Any]:
+        rows = self._repository.list_workstreams(
+            project_id=project_id,
+            status=status,
+            limit=limit + 1,
+            offset=offset,
+        )
+        has_more = len(rows) > limit
         workstreams = [
             self._compact_workstream(item)
-            for item in self._repository.list_workstreams(
-                project_id=project_id, status=status, limit=limit
-            )
+            for item in rows[:limit]
         ]
-        return {"count": len(workstreams), "limit": limit, "workstreams": workstreams}
+        return {
+            "count": len(workstreams),
+            "limit": limit,
+            "has_more": has_more,
+            "workstreams": workstreams,
+        }
 
     def resolve_workstream(self, request: WorkstreamResolveInput) -> dict[str, Any]:
+        scoped_project_id = request.project_id
+        if scoped_project_id:
+            scoped_project = self._repository.get_project(scoped_project_id)
+            if not scoped_project:
+                raise NotFoundError(
+                    f"Project not found: {scoped_project_id}",
+                    code="project_not_found",
+                )
+            scoped_project, _ = self._canonical_project(scoped_project)
+            scoped_project_id = str(scoped_project["id"])
+
+        selectors: dict[str, dict[str, dict[str, Any]]] = {}
+        redirected_from = None
         if request.workstream_id:
             workstream = self._repository.get_workstream(request.workstream_id)
-            if workstream and (not request.project_id or workstream["project_id"] == request.project_id):
-                redirected_from = None
-                if workstream["status"] == "merged" and workstream["merged_into_workstream_id"]:
-                    redirected_from = workstream["id"]
-                    workstream = self._repository.get_workstream(
-                        workstream["merged_into_workstream_id"]
+            if not workstream:
+                raise NotFoundError(
+                    f"Workstream not found: {request.workstream_id}",
+                    code="workstream_not_found",
+                )
+            workstream, redirected_from = self._canonical_workstream(workstream)
+            if scoped_project_id:
+                project_ids = {
+                    str(item["project_id"])
+                    for item in self._repository.list_workstream_projects(
+                        str(workstream["id"])
                     )
-                    if not workstream:
-                        raise ConflictError("Merged Workstream successor is missing")
-                return {
-                    "result": "resolved",
-                    "reason": "merged_successor" if redirected_from else "explicit_id",
-                    "workstream": self._compact_workstream(workstream),
-                    **({"redirected_from": redirected_from} if redirected_from else {}),
                 }
-        candidates: list[dict[str, Any]] = []
+                if scoped_project_id not in project_ids:
+                    raise ConflictError(
+                        "Workstream and project selectors identify different entities",
+                        code="selector_conflict",
+                        details={
+                            "selectors": ["workstream_id", "project_id"],
+                            "workstream_id": request.workstream_id,
+                            "workstream_project_ids": sorted(project_ids),
+                        },
+                    )
+            selectors["workstream_id"] = {str(workstream["id"]): workstream}
+
         if request.name_or_alias:
             candidates = self._repository.find_workstreams_by_name(
                 normalize_exact_label(request.name_or_alias),
-                project_id=request.project_id,
+                project_id=scoped_project_id,
             )
             resolved_candidates: dict[str, dict[str, Any]] = {}
             for item in candidates:
-                if item["status"] == "merged" and item["merged_into_workstream_id"]:
-                    successor = self._repository.get_workstream(item["merged_into_workstream_id"])
-                    if successor:
-                        item = successor
-                resolved_candidates[item["id"]] = item
-            candidates = list(resolved_candidates.values())
-        compact = [self._compact_workstream(item) for item in candidates]
+                item, _ = self._canonical_workstream(item)
+                resolved_candidates[str(item["id"])] = item
+            selectors["name_or_alias"] = resolved_candidates
+
+        candidates = self._intersect_selector_candidates("workstream", selectors)
+        compact = [self._compact_workstream(item) for item in candidates.values()]
         if len(compact) == 1:
-            return {"result": "resolved", "reason": "name_or_alias", "workstream": compact[0]}
+            reason = (
+                "merged_successor"
+                if redirected_from
+                else "explicit_id"
+                if request.workstream_id
+                else "name_or_alias"
+            )
+            return {
+                "result": "resolved",
+                "reason": reason,
+                "workstream": compact[0],
+                **({"redirected_from": redirected_from} if redirected_from else {}),
+            }
         if compact:
             return {"result": "needs_input", "reason": "name_or_alias", "candidates": compact}
         return {"result": "unresolved", "reason": "no_registered_workstream"}
@@ -641,20 +958,62 @@ class WorklogService:
         self,
         workstream_id: str,
         update: WorkstreamUpdateInput,
+        *,
+        agent: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(update.model_dump(mode="json", exclude_none=True))
+        fingerprint = self._request_fingerprint(
+            "workstream.update",
+            {"workstream_id": workstream_id, "update": update.model_dump(mode="json")},
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         workstream = self._repository.get_workstream(workstream_id)
         if not workstream:
             raise NotFoundError(f"Workstream not found: {workstream_id}")
         if workstream["status"] == "merged":
             raise ConflictError("Merged workstreams cannot be updated")
+        current_revision = int(workstream["revision"])
+        if update.expected_revision not in {None, current_revision}:
+            raise ConflictError("Workstream revision is stale", code="stale_revision")
+        project_ids = update.project_ids
+        if project_ids is not None:
+            if not project_ids or len(project_ids) != len(set(project_ids)):
+                raise ValidationError("project_ids must contain one or more unique projects")
+            missing_projects = [
+                project_id
+                for project_id in project_ids
+                if not self._repository.project_exists(project_id)
+            ]
+            if missing_projects:
+                raise ValidationError(
+                    "Workstream projects must be active and registered",
+                    details={"project_ids": missing_projects},
+                )
+        affected_records = self._repository.record_ids_for_workstream(workstream_id)
+        action_digest = self._require_human(
+            ActionPreview(
+                action="update workstream",
+                subject=workstream_id,
+                consequences=(
+                    f"Updates fields: {', '.join(sorted(update.model_fields_set - {'expected_revision', 'membership_repairs'}))}.",
+                    f"May affect records: {', '.join(affected_records) or 'none'}.",
+                ),
+                reason=update.correction_reason,
+            )
+        )
         now = utc_now()
-        values: dict[str, Any] = {"updated_at": now}
+        values: dict[str, Any] = {"updated_at": now, "revision": current_revision + 1}
         for field in ("display_name", "summary", "status"):
             if field in update.model_fields_set:
                 values[field] = getattr(update, field)
         if "status" in update.model_fields_set:
             values["archived_at"] = now if update.status == "archived" else None
+        if project_ids is not None:
+            values["project_id"] = project_ids[0]
         display_name = update.display_name or str(workstream["display_name"])
         aliases: list[tuple[str, str]] | None = None
         if update.aliases is not None:
@@ -668,7 +1027,17 @@ class WorklogService:
                 raise ValidationError("Workstream update repeats a normalized alias")
         change_id = new_id("CHG", now)
         with self._repository.transaction():
+            self._apply_membership_repairs(
+                update.membership_repairs,
+                reason=update.correction_reason,
+                agent=agent,
+                session_id=session_id,
+            )
             self._repository.update_workstream(workstream_id, values)
+            if project_ids is not None:
+                self._repository.replace_workstream_projects(
+                    workstream_id, project_ids, added_at=now
+                )
             if aliases is not None:
                 self._repository.replace_workstream_aliases(
                     workstream_id,
@@ -693,6 +1062,7 @@ class WorklogService:
                         "created_at": now,
                     }
                 )
+            self._assert_membership_invariant()
             self._repository.insert_change(
                 {
                     "change_id": change_id,
@@ -703,20 +1073,48 @@ class WorklogService:
                     "device_id": self._device_id,
                     "payload_json": canonical_json(
                         {
-                            "fields": sorted(update.model_fields_set - {"correction_reason"}),
+                            "fields": sorted(
+                                update.model_fields_set
+                                - {"correction_reason", "expected_revision", "membership_repairs"}
+                            ),
                             "correction_reason": update.correction_reason,
                         }
                     ),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": update.correction_reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {"result": "updated", "workstream": self.get_workstream(workstream_id), "change_id": change_id}
+            response = {
+                "result": "updated",
+                "workstream": self.get_workstream(workstream_id),
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def merge_workstream(
         self,
         source_workstream_id: str,
         request: WorkstreamMergeInput,
+        *,
+        agent: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(request.model_dump(mode="json"))
+        fingerprint = self._request_fingerprint(
+            "workstream.merge",
+            {
+                "source_workstream_id": source_workstream_id,
+                "request": request.model_dump(mode="json"),
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         if source_workstream_id == request.target_workstream_id:
             raise ValidationError("A workstream cannot be merged into itself")
         source = self._repository.get_workstream(source_workstream_id)
@@ -729,11 +1127,70 @@ class WorklogService:
             raise ConflictError("Source workstream is already merged")
         if target["status"] == "merged":
             raise ConflictError("Target workstream is merged; resolve its active successor")
-        if source["project_id"] != target["project_id"]:
-            raise ConflictError("Workstreams can be merged only within the same project")
+        source_revision = int(source["revision"])
+        target_revision = int(target["revision"])
+        if request.expected_source_revision not in {None, source_revision}:
+            raise ConflictError("Source workstream revision is stale", code="stale_revision")
+        if request.expected_target_revision not in {None, target_revision}:
+            raise ConflictError("Target workstream revision is stale", code="stale_revision")
+        source_projects = {
+            item["project_id"]
+            for item in self._repository.list_workstream_projects(source_workstream_id)
+        }
+        target_projects = {
+            item["project_id"]
+            for item in self._repository.list_workstream_projects(request.target_workstream_id)
+        }
+        if request.project_ids is None:
+            if source_projects != target_projects:
+                raise ConflictError(
+                    "Merging workstreams with different projects requires explicit project_ids",
+                    code="project_reconciliation_required",
+                    details={
+                        "source_project_ids": sorted(source_projects),
+                        "target_project_ids": sorted(target_projects),
+                    },
+                )
+            final_project_ids = sorted(target_projects)
+        else:
+            final_project_ids = request.project_ids
+        if not final_project_ids or len(final_project_ids) != len(set(final_project_ids)):
+            raise ValidationError("Merged workstream project_ids must be non-empty and unique")
+        missing_projects = [
+            project_id
+            for project_id in final_project_ids
+            if not self._repository.project_exists(project_id)
+        ]
+        if missing_projects:
+            raise ValidationError(
+                "Merged workstream projects must be active and registered",
+                details={"project_ids": missing_projects},
+            )
+        affected_records = sorted(
+            set(self._repository.record_ids_for_workstream(source_workstream_id))
+            | set(self._repository.record_ids_for_workstream(request.target_workstream_id))
+        )
+        action_digest = self._require_human(
+            ActionPreview(
+                action="merge workstream",
+                subject=f"{source_workstream_id} -> {request.target_workstream_id}",
+                consequences=(
+                    "The source becomes a terminal tombstone and cannot receive assignments.",
+                    f"Redirects assignments for records: {', '.join(affected_records) or 'none'}.",
+                    f"The target project set becomes: {', '.join(final_project_ids)}.",
+                ),
+                reason=request.rationale,
+            )
+        )
         now = utc_now()
         change_id = new_id("CHG", now)
         with self._repository.transaction():
+            self._apply_membership_repairs(
+                request.membership_repairs,
+                reason=request.rationale,
+                agent=agent,
+                session_id=session_id,
+            )
             self._repository.merge_workstream(
                 source_workstream_id,
                 request.target_workstream_id,
@@ -746,9 +1203,23 @@ class WorklogService:
                     "merged_into_workstream_id": request.target_workstream_id,
                     "archived_at": now,
                     "updated_at": now,
+                    "revision": source_revision + 1,
                 },
             )
-            self._repository.update_workstream(request.target_workstream_id, {"updated_at": now})
+            self._repository.update_workstream(
+                request.target_workstream_id,
+                {
+                    "updated_at": now,
+                    "revision": target_revision + 1,
+                    "project_id": final_project_ids[0],
+                },
+            )
+            self._repository.replace_workstream_projects(
+                request.target_workstream_id,
+                final_project_ids,
+                added_at=now,
+            )
+            self._assert_membership_invariant()
             self._repository.insert_change(
                 {
                     "change_id": change_id,
@@ -764,33 +1235,35 @@ class WorklogService:
                             "merge_authority": request.merge_authority,
                         }
                     ),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": request.rationale,
+                    "action_digest": action_digest,
                 }
             )
-        return {
-            "result": "merged",
-            "source_workstream_id": source_workstream_id,
-            "target": self.get_workstream(request.target_workstream_id),
-            "change_id": change_id,
-        }
+            response = {
+                "result": "merged",
+                "source_workstream_id": source_workstream_id,
+                "target": self.get_workstream(request.target_workstream_id),
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def resolve_project(self, request: ProjectResolveInput) -> dict[str, Any]:
+        selectors: dict[str, dict[str, dict[str, Any]]] = {}
+        redirected_from = None
         if request.project_id:
             project = self._repository.get_project(request.project_id)
-            if project:
-                redirected_from = None
-                if project["status"] == "merged" and project["merged_into_project_id"]:
-                    redirected_from = project["id"]
-                    project = self._repository.get_project(project["merged_into_project_id"])
-                    if not project:
-                        raise ConflictError("Merged project successor is missing")
-                return {
-                    "result": "resolved",
-                    "reason": "merged_successor" if redirected_from else "explicit_id",
-                    "project": self._compact_project(project),
-                    **({"redirected_from": redirected_from} if redirected_from else {}),
-                }
-        candidates: dict[str, dict[str, Any]] = {}
-        reason = "unresolved"
+            if not project:
+                raise NotFoundError(
+                    f"Project not found: {request.project_id}",
+                    code="project_not_found",
+                )
+            project, redirected_from = self._canonical_project(project)
+            selectors["project_id"] = {str(project["id"]): project}
+
         if request.locator_type and request.locator:
             probe = ProjectLocatorInput(
                 locator_type=request.locator_type,
@@ -799,30 +1272,41 @@ class WorklogService:
                 device_id=self._device_id if request.locator_type == "workspace_root" else None,
             )
             normalized, device_id = normalize_project_locator(probe)
+            candidates: dict[str, dict[str, Any]] = {}
             for project in self._repository.find_project_by_locator(
                 request.locator_type, normalized, device_id=device_id
             ):
-                if project["status"] == "merged" and project["merged_into_project_id"]:
-                    successor = self._repository.get_project(project["merged_into_project_id"])
-                    if successor:
-                        project = successor
-                candidates[project["id"]] = project
-            if candidates:
-                reason = "locator"
-        if not candidates and request.name_or_alias:
+                project, _ = self._canonical_project(project)
+                candidates[str(project["id"])] = project
+            selectors["locator"] = candidates
+        if request.name_or_alias:
             normalized = normalize_project_name(request.name_or_alias)
+            candidates = {}
             for project in self._repository.find_projects_by_name(normalized):
-                if project["status"] == "merged" and project["merged_into_project_id"]:
-                    successor = self._repository.get_project(project["merged_into_project_id"])
-                    if successor:
-                        project = successor
-                candidates[project["id"]] = project
-            if candidates:
-                reason = "name_or_alias"
+                project, _ = self._canonical_project(project)
+                candidates[str(project["id"])] = project
+            selectors["name_or_alias"] = candidates
+
+        candidates = self._intersect_selector_candidates("project", selectors)
         projects = [self._compact_project(project) for project in candidates.values()]
         if len(projects) == 1:
-            return {"result": "resolved", "reason": reason, "project": projects[0]}
+            reason = (
+                "merged_successor"
+                if redirected_from
+                else "explicit_id"
+                if request.project_id
+                else "combined_selectors"
+                if len(selectors) > 1
+                else next(iter(selectors))
+            )
+            return {
+                "result": "resolved",
+                "reason": reason,
+                "project": projects[0],
+                **({"redirected_from": redirected_from} if redirected_from else {}),
+            }
         if projects:
+            reason = "combined_selectors" if len(selectors) > 1 else next(iter(selectors))
             return {"result": "needs_input", "reason": reason, "candidates": projects}
         return {"result": "unresolved", "reason": "no_registered_project"}
 
@@ -832,8 +1316,20 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(proposal.model_dump(mode="json", exclude_none=True))
+        fingerprint = self._request_fingerprint(
+            "project.proposal.create",
+            {
+                "proposal": proposal.model_dump(mode="json", exclude_none=True),
+                "agent": agent,
+                "session_id": session_id,
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         if self._repository.get_project(proposal.suggested_project_id):
             raise ConflictError(f"Project already exists: {proposal.suggested_project_id}")
         for record_id in proposal.affected_record_ids:
@@ -854,6 +1350,7 @@ class WorklogService:
         proposal_id = new_id("PROJPROP", now)
         change_id = new_id("CHG", now)
         value = proposal.model_dump(mode="json", exclude_none=True)
+        content_digest = hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
         with self._repository.transaction():
             self._repository.insert_project_proposal(
                 {
@@ -872,6 +1369,9 @@ class WorklogService:
                     "reviewed_at": None,
                     "resolved_project_id": None,
                     "rejection_reason": None,
+                    "revision": 1,
+                    "content_digest": content_digest,
+                    "decision_reason": None,
                 }
             )
             self._repository.insert_change(
@@ -890,11 +1390,26 @@ class WorklogService:
                     ),
                 }
             )
-        return {"result": "proposed", "proposal_id": proposal_id, "change_id": change_id}
+            response = {
+                "result": "proposed",
+                "proposal_id": proposal_id,
+                "digest": content_digest,
+                "revision": 1,
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
-    def list_project_proposals(self, *, status: str = "pending", limit: int = 100) -> dict[str, Any]:
+    def list_project_proposals(
+        self, *, status: str = "pending", limit: int = 100, offset: int = 0
+    ) -> dict[str, Any]:
         proposals = []
-        for row in self._repository.list_project_proposals(status=status, limit=limit):
+        rows = self._repository.list_project_proposals(
+            status=status, limit=limit + 1, offset=offset
+        )
+        has_more = len(rows) > limit
+        for row in rows[:limit]:
             proposal = json.loads(row["proposal_json"])
             proposals.append(
                 {
@@ -911,9 +1426,25 @@ class WorklogService:
                     "created_at": row["created_at"],
                     "proposed_by_agent": row["proposed_by_agent"],
                     "proposed_by_session": row["proposed_by_session"],
+                    "digest": row["content_digest"],
+                    "revision": row["revision"],
                 }
             )
-        return {"count": len(proposals), "limit": limit, "proposals": proposals}
+        return {
+            "count": len(proposals),
+            "limit": limit,
+            "has_more": has_more,
+            "proposals": proposals,
+        }
+
+    def get_project_proposal(self, proposal_id: str) -> dict[str, Any]:
+        row = self._repository.get_project_proposal(proposal_id)
+        if not row:
+            raise NotFoundError(f"Project proposal not found: {proposal_id}")
+        return {
+            **{key: value for key, value in row.items() if key != "proposal_json"},
+            "proposal": json.loads(row["proposal_json"]),
+        }
 
     def approve_project_proposal(
         self,
@@ -922,11 +1453,65 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        fingerprint = self._request_fingerprint(
+            "project.proposal.approve",
+            {"proposal_id": proposal_id, "approval": approval.model_dump(mode="json")},
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         row = self._repository.get_project_proposal(proposal_id)
-        if not row or row["status"] != "pending":
-            raise NotFoundError(f"Pending project proposal not found: {proposal_id}")
+        if not row:
+            raise NotFoundError(f"Project proposal not found: {proposal_id}")
+        if approval.expected_digest and approval.expected_digest != row["content_digest"]:
+            raise ConflictError("Project proposal digest is stale", code="stale_digest")
         proposal = ProjectProposalInput.model_validate(json.loads(row["proposal_json"]))
+        if row["status"] == "approved":
+            project = self._project_detail(str(row["resolved_project_id"]))
+            expected = {
+                "id": approval.project_id or proposal.suggested_project_id,
+                "display_name": approval.display_name or proposal.display_name,
+                "existence_basis": approval.existence_basis or proposal.existence_basis,
+                "registration_authority": approval.registration_authority,
+                "decision_reason": approval.reason,
+            }
+            observed = {
+                "id": project["id"],
+                "display_name": project["display_name"],
+                "existence_basis": project["existence_basis"],
+                "registration_authority": project["registration_authority"],
+                "decision_reason": row["decision_reason"],
+            }
+            if expected != observed:
+                raise ConflictError(
+                    "Project proposal was already approved with a different decision",
+                    code="terminal_proposal_conflict",
+                )
+            return {
+                "result": "replayed",
+                "proposal_id": proposal_id,
+                "project": project,
+                "idempotency_replayed": True,
+            }
+        if row["status"] != "pending":
+            raise ConflictError(
+                f"Project proposal is already {row['status']}",
+                code="terminal_proposal_conflict",
+            )
+        decision_reason = approval.reason
+        action_digest = self._require_human(
+            ActionPreview(
+                action="approve project proposal",
+                subject=f"{proposal_id}@{row['content_digest']}",
+                consequences=(
+                    "Registers one active project from the exact proposal content.",
+                    "Closes the proposal as approved and preserves its evidence.",
+                ),
+                reason=decision_reason,
+            )
+        )
         registration = ProjectRegistrationInput(
             project_id=approval.project_id or proposal.suggested_project_id,
             display_name=approval.display_name or proposal.display_name,
@@ -936,15 +1521,23 @@ class WorklogService:
             locators=proposal.locators,
             evidence=proposal.evidence,
             registration_authority=approval.registration_authority,
+            reason=decision_reason,
         )
+        now = utc_now()
         with self._repository.transaction():
-            response = self._insert_project(registration, agent=agent, session_id=session_id)
-            proposal_change_id = new_id("CHG")
+            response = self._insert_project(
+                registration,
+                agent=agent,
+                session_id=session_id,
+                action_digest=action_digest,
+            )
+            proposal_change_id = new_id("CHG", now)
             self._repository.resolve_project_proposal(
                 proposal_id,
                 status="approved",
-                reviewed_at=utc_now(),
+                reviewed_at=now,
                 resolved_project_id=response["project"]["id"],
+                decision_reason=decision_reason,
             )
             self._repository.insert_change(
                 {
@@ -952,26 +1545,74 @@ class WorklogService:
                     "entity_type": "project-proposal",
                     "entity_id": proposal_id,
                     "operation": "approved",
-                    "occurred_at": utc_now(),
+                    "occurred_at": now,
                     "device_id": self._device_id,
                     "payload_json": canonical_json(
                         {"resolved_project_id": response["project"]["id"]}
                     ),
+                    "actor": approval.registration_authority,
+                    "session_id": session_id,
+                    "reason": decision_reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {
-            **response,
-            "result": "approved",
-            "proposal_id": proposal_id,
-            "proposal_change_id": proposal_change_id,
-        }
+            result = {
+                **response,
+                "result": "approved",
+                "proposal_id": proposal_id,
+                "proposal_change_id": proposal_change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, result, now)
+        return result
 
-    def reject_project_proposal(self, proposal_id: str, *, reason: str) -> dict[str, Any]:
+    def reject_project_proposal(
+        self,
+        proposal_id: str,
+        *,
+        reason: str,
+        expected_digest: str,
+        agent: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        fingerprint = self._request_fingerprint(
+            "project.proposal.reject",
+            {
+                "proposal_id": proposal_id,
+                "reason": reason,
+                "expected_digest": expected_digest,
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         row = self._repository.get_project_proposal(proposal_id)
-        if not row or row["status"] != "pending":
-            raise NotFoundError(f"Pending project proposal not found: {proposal_id}")
+        if not row:
+            raise NotFoundError(f"Project proposal not found: {proposal_id}")
         if not reason.strip():
             raise ValidationError("Project proposal rejection requires a reason")
+        if expected_digest and expected_digest != row["content_digest"]:
+            raise ConflictError("Project proposal digest is stale", code="stale_digest")
+        if row["status"] == "rejected" and row["decision_reason"] == reason:
+            return {
+                "result": "replayed",
+                "proposal_id": proposal_id,
+                "idempotency_replayed": True,
+            }
+        if row["status"] != "pending":
+            raise ConflictError(
+                f"Project proposal is already {row['status']}",
+                code="terminal_proposal_conflict",
+            )
+        action_digest = self._require_human(
+            ActionPreview(
+                action="reject project proposal",
+                subject=f"{proposal_id}@{row['content_digest']}",
+                consequences=("Closes the proposal as rejected while preserving its evidence.",),
+                reason=reason,
+            )
+        )
         now = utc_now()
         change_id = new_id("CHG", now)
         with self._repository.transaction():
@@ -980,6 +1621,7 @@ class WorklogService:
                 status="rejected",
                 reviewed_at=now,
                 rejection_reason=reason,
+                decision_reason=reason,
             )
             self._repository.insert_change(
                 {
@@ -990,9 +1632,20 @@ class WorklogService:
                     "occurred_at": now,
                     "device_id": self._device_id,
                     "payload_json": canonical_json({"reason": reason}),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {"result": "rejected", "proposal_id": proposal_id, "change_id": change_id}
+            response = {
+                "result": "rejected",
+                "proposal_id": proposal_id,
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def propose_workstream(
         self,
@@ -1000,10 +1653,30 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ensure_no_secret_material(proposal.model_dump(mode="json", exclude_none=True))
-        if not self._repository.project_exists(proposal.project_id):
-            raise ValidationError(f"Project is not registered: {proposal.project_id}")
+        fingerprint = self._request_fingerprint(
+            "workstream.proposal.create",
+            {
+                "proposal": proposal.model_dump(mode="json", exclude_none=True),
+                "agent": agent,
+                "session_id": session_id,
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
+        missing_projects = [
+            project_id
+            for project_id in proposal.project_ids
+            if not self._repository.project_exists(project_id)
+        ]
+        if missing_projects:
+            raise ValidationError(
+                "Workstream proposal projects must be active and registered",
+                details={"project_ids": missing_projects},
+            )
         if self._repository.get_workstream(proposal.suggested_workstream_id):
             raise ConflictError(f"Workstream already exists: {proposal.suggested_workstream_id}")
         for record_id in proposal.affected_record_ids:
@@ -1011,6 +1684,10 @@ class WorklogService:
         now = utc_now()
         proposal_id = new_id("WSPROP", now)
         change_id = new_id("CHG", now)
+        proposal_value = proposal.model_dump(mode="json", exclude_none=True)
+        content_digest = hashlib.sha256(
+            canonical_json(proposal_value).encode("utf-8")
+        ).hexdigest()
         with self._repository.transaction():
             self._repository.insert_workstream_proposal(
                 {
@@ -1020,9 +1697,7 @@ class WorklogService:
                     "display_name": proposal.display_name,
                     "normalized_display_name": normalize_exact_label(proposal.display_name),
                     "confidence": proposal.confidence,
-                    "proposal_json": canonical_json(
-                        proposal.model_dump(mode="json", exclude_none=True)
-                    ),
+                    "proposal_json": canonical_json(proposal_value),
                     "status": "pending",
                     "created_at": now,
                     "proposed_by_agent": agent,
@@ -1031,6 +1706,9 @@ class WorklogService:
                     "reviewed_at": None,
                     "resolved_workstream_id": None,
                     "rejection_reason": None,
+                    "revision": 1,
+                    "content_digest": content_digest,
+                    "decision_reason": None,
                 }
             )
             self._repository.insert_change(
@@ -1044,22 +1722,36 @@ class WorklogService:
                     "payload_json": canonical_json(
                         {
                             "suggested_workstream_id": proposal.suggested_workstream_id,
-                            "project_id": proposal.project_id,
+                            "project_ids": proposal.project_ids,
                             "confidence": proposal.confidence,
                         }
                     ),
                 }
             )
-        return {"result": "proposed", "proposal_id": proposal_id, "change_id": change_id}
+            response = {
+                "result": "proposed",
+                "proposal_id": proposal_id,
+                "digest": content_digest,
+                "revision": 1,
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def list_workstream_proposals(
         self,
         *,
         status: str = "pending",
         limit: int = 100,
+        offset: int = 0,
     ) -> dict[str, Any]:
         proposals = []
-        for row in self._repository.list_workstream_proposals(status=status, limit=limit):
+        rows = self._repository.list_workstream_proposals(
+            status=status, limit=limit + 1, offset=offset
+        )
+        has_more = len(rows) > limit
+        for row in rows[:limit]:
             proposal = json.loads(row["proposal_json"])
             proposals.append(
                 {
@@ -1067,6 +1759,7 @@ class WorklogService:
                     "status": row["status"],
                     "suggested_workstream_id": row["suggested_workstream_id"],
                     "project_id": row["project_id"],
+                    "project_ids": proposal.get("project_ids", [row["project_id"]]),
                     "display_name": row["display_name"],
                     "confidence": row["confidence"],
                     "rationale": proposal["rationale"],
@@ -1074,9 +1767,25 @@ class WorklogService:
                     "created_at": row["created_at"],
                     "proposed_by_agent": row["proposed_by_agent"],
                     "proposed_by_session": row["proposed_by_session"],
+                    "digest": row["content_digest"],
+                    "revision": row["revision"],
                 }
             )
-        return {"count": len(proposals), "limit": limit, "proposals": proposals}
+        return {
+            "count": len(proposals),
+            "limit": limit,
+            "has_more": has_more,
+            "proposals": proposals,
+        }
+
+    def get_workstream_proposal(self, proposal_id: str) -> dict[str, Any]:
+        row = self._repository.get_workstream_proposal(proposal_id)
+        if not row:
+            raise NotFoundError(f"Workstream proposal not found: {proposal_id}")
+        return {
+            **{key: value for key, value in row.items() if key != "proposal_json"},
+            "proposal": json.loads(row["proposal_json"]),
+        }
 
     def approve_workstream_proposal(
         self,
@@ -1085,32 +1794,97 @@ class WorklogService:
         *,
         agent: str | None,
         session_id: str | None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        fingerprint = self._request_fingerprint(
+            "workstream.proposal.approve",
+            {"proposal_id": proposal_id, "approval": approval.model_dump(mode="json")},
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         row = self._repository.get_workstream_proposal(proposal_id)
-        if not row or row["status"] != "pending":
-            raise NotFoundError(f"Pending workstream proposal not found: {proposal_id}")
+        if not row:
+            raise NotFoundError(f"Workstream proposal not found: {proposal_id}")
+        if approval.expected_digest and approval.expected_digest != row["content_digest"]:
+            raise ConflictError("Workstream proposal digest is stale", code="stale_digest")
         proposal = WorkstreamProposalInput.model_validate(json.loads(row["proposal_json"]))
+        if row["status"] == "approved":
+            workstream = self.get_workstream(str(row["resolved_workstream_id"]))
+            expected_project_ids = sorted(approval.project_ids or proposal.project_ids)
+            observed_project_ids = sorted(
+                str(item["project_id"])
+                for item in workstream["project_memberships"]
+            )
+            expected = {
+                "id": approval.workstream_id or proposal.suggested_workstream_id,
+                "display_name": approval.display_name or proposal.display_name,
+                "project_ids": expected_project_ids,
+                "registration_authority": approval.registration_authority,
+                "decision_reason": approval.reason,
+            }
+            observed = {
+                "id": workstream["id"],
+                "display_name": workstream["display_name"],
+                "project_ids": observed_project_ids,
+                "registration_authority": workstream["registration_authority"],
+                "decision_reason": row["decision_reason"],
+            }
+            if expected != observed:
+                raise ConflictError(
+                    "Workstream proposal was already approved with a different decision",
+                    code="terminal_proposal_conflict",
+                )
+            return {
+                "result": "replayed",
+                "proposal_id": proposal_id,
+                "workstream": workstream,
+                "idempotency_replayed": True,
+            }
+        if row["status"] != "pending":
+            raise ConflictError(
+                f"Workstream proposal is already {row['status']}",
+                code="terminal_proposal_conflict",
+            )
+        decision_reason = approval.reason
+        action_digest = self._require_human(
+            ActionPreview(
+                action="approve workstream proposal",
+                subject=f"{proposal_id}@{row['content_digest']}",
+                consequences=(
+                    "Registers one active workstream from the exact proposal content.",
+                    "Closes the proposal as approved and preserves its evidence.",
+                ),
+                reason=decision_reason,
+            )
+        )
         registration = WorkstreamRegistrationInput(
             workstream_id=approval.workstream_id or proposal.suggested_workstream_id,
-            project_id=approval.project_id or proposal.project_id,
+            project_ids=(
+                approval.project_ids
+                or ([approval.project_id] if approval.project_id else proposal.project_ids)
+            ),
             display_name=approval.display_name or proposal.display_name,
             summary=proposal.summary,
             aliases=proposal.aliases,
             registration_authority=approval.registration_authority,
+            reason=decision_reason,
         )
+        now = utc_now()
         with self._repository.transaction():
             response = self.register_workstream(
                 registration,
                 agent=agent,
                 session_id=session_id,
+                confirmed_action_digest=action_digest,
             )
-            proposal_change_id = new_id("CHG")
-            now = utc_now()
+            proposal_change_id = new_id("CHG", now)
             self._repository.resolve_workstream_proposal(
                 proposal_id,
                 status="approved",
                 reviewed_at=now,
                 resolved_workstream_id=response["workstream"]["id"],
+                decision_reason=decision_reason,
             )
             self._repository.insert_change(
                 {
@@ -1123,21 +1897,69 @@ class WorklogService:
                     "payload_json": canonical_json(
                         {"resolved_workstream_id": response["workstream"]["id"]}
                     ),
+                    "actor": approval.registration_authority,
+                    "session_id": session_id,
+                    "reason": decision_reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {
-            **response,
-            "result": "approved",
-            "proposal_id": proposal_id,
-            "proposal_change_id": proposal_change_id,
-        }
+            result = {
+                **response,
+                "result": "approved",
+                "proposal_id": proposal_id,
+                "proposal_change_id": proposal_change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, result, now)
+        return result
 
-    def reject_workstream_proposal(self, proposal_id: str, *, reason: str) -> dict[str, Any]:
+    def reject_workstream_proposal(
+        self,
+        proposal_id: str,
+        *,
+        reason: str,
+        expected_digest: str,
+        agent: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        fingerprint = self._request_fingerprint(
+            "workstream.proposal.reject",
+            {
+                "proposal_id": proposal_id,
+                "reason": reason,
+                "expected_digest": expected_digest,
+            },
+        )
+        replay = self._idempotent_replay(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         row = self._repository.get_workstream_proposal(proposal_id)
-        if not row or row["status"] != "pending":
-            raise NotFoundError(f"Pending workstream proposal not found: {proposal_id}")
+        if not row:
+            raise NotFoundError(f"Workstream proposal not found: {proposal_id}")
         if not reason.strip():
             raise ValidationError("Workstream proposal rejection requires a reason")
+        if expected_digest and expected_digest != row["content_digest"]:
+            raise ConflictError("Workstream proposal digest is stale", code="stale_digest")
+        if row["status"] == "rejected" and row["decision_reason"] == reason:
+            return {
+                "result": "replayed",
+                "proposal_id": proposal_id,
+                "idempotency_replayed": True,
+            }
+        if row["status"] != "pending":
+            raise ConflictError(
+                f"Workstream proposal is already {row['status']}",
+                code="terminal_proposal_conflict",
+            )
+        action_digest = self._require_human(
+            ActionPreview(
+                action="reject workstream proposal",
+                subject=f"{proposal_id}@{row['content_digest']}",
+                consequences=("Closes the proposal as rejected while preserving its evidence.",),
+                reason=reason,
+            )
+        )
         now = utc_now()
         change_id = new_id("CHG", now)
         with self._repository.transaction():
@@ -1146,6 +1968,7 @@ class WorklogService:
                 status="rejected",
                 reviewed_at=now,
                 rejection_reason=reason,
+                decision_reason=reason,
             )
             self._repository.insert_change(
                 {
@@ -1156,9 +1979,20 @@ class WorklogService:
                     "occurred_at": now,
                     "device_id": self._device_id,
                     "payload_json": canonical_json({"reason": reason}),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": reason,
+                    "action_digest": action_digest,
                 }
             )
-        return {"result": "rejected", "proposal_id": proposal_id, "change_id": change_id}
+            response = {
+                "result": "rejected",
+                "proposal_id": proposal_id,
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._save_idempotent(idempotency_key, fingerprint, response, now)
+        return response
 
     def checkpoint(
         self,
@@ -1167,15 +2001,33 @@ class WorklogService:
         idempotency_key: str | None,
         agent: str | None,
         session_id: str | None,
+        confirmation_provider: ConfirmationProvider | None = None,
     ) -> dict[str, Any]:
+        confirmation_provider = confirmation_provider or self._confirmation_provider
         ensure_no_secret_material(checkpoint.model_dump(mode="json", exclude_none=True))
         if checkpoint.pending:
-            return self._create_pending(checkpoint, session_id=session_id)
+            return self._create_pending(
+                checkpoint,
+                idempotency_key=idempotency_key,
+                agent=agent,
+                session_id=session_id,
+            )
 
+        request_fingerprint = hashlib.sha256(
+            canonical_json(
+                {
+                    "checkpoint": checkpoint.model_dump(mode="json", exclude_none=True),
+                    "agent": agent,
+                    "session_id": session_id,
+                }
+            ).encode("utf-8")
+        ).hexdigest()
         if idempotency_key:
-            existing_response = self._repository.get_idempotent_response(idempotency_key)
+            existing_response = self._repository.get_idempotent_response(
+                idempotency_key, request_fingerprint
+            )
             if existing_response is not None:
-                return existing_response
+                return {**existing_response, "idempotency_replayed": True}
 
         now = utc_now()
         fields_set = checkpoint.model_fields_set
@@ -1223,6 +2075,21 @@ class WorklogService:
             workstream_id = checkpoint.workstream_id if "workstream_id" in fields_set else existing["workstream_id"]
             status = checkpoint.status if "status" in fields_set else str(existing["type_status"])
             started_at = str(existing["started_at"])
+            current_revision = self._repository.current_revision_number(record_id)
+            if (
+                checkpoint.expected_revision is not None
+                and checkpoint.expected_revision != current_revision
+            ):
+                raise ConflictError(
+                    f"Record revision is stale: expected {checkpoint.expected_revision}, "
+                    f"current {current_revision}",
+                    code="stale_revision",
+                    details={
+                        "record_id": record_id,
+                        "expected_revision": checkpoint.expected_revision,
+                        "current_revision": current_revision,
+                    },
+                )
 
         requested_memberships: list[dict[str, str]] | None = None
         if checkpoint.project_memberships is not None:
@@ -1317,6 +2184,48 @@ class WorklogService:
             else None
         )
 
+        final_project_ids = (
+            {item["project_id"] for item in requested_memberships}
+            if requested_memberships is not None
+            else {
+                item["project_id"]
+                for item in (
+                    self._repository.list_record_projects(record_id)
+                    if existing and record_id
+                    else []
+                )
+            }
+        )
+        final_workstream_ids = (
+            {item["workstream_id"] for item in requested_workstreams}
+            if requested_workstreams is not None
+            else {
+                item["workstream_id"]
+                for item in (
+                    self._repository.list_record_workstreams(record_id)
+                    if existing and record_id
+                    else []
+                )
+            }
+        )
+        workstream_projects = self._repository.project_ids_for_workstreams(
+            sorted(final_workstream_ids)
+        )
+        missing_overlap = {
+            workstream_id: sorted(project_ids)
+            for workstream_id, project_ids in workstream_projects.items()
+            if not (final_project_ids & project_ids)
+        }
+        if missing_overlap:
+            raise ValidationError(
+                "Record workstream assignments require an explicit overlapping project membership",
+                code="workstream_project_overlap_required",
+                details={
+                    "record_projects": sorted(final_project_ids),
+                    "workstreams": missing_overlap,
+                },
+            )
+
         if checkpoint.payload is not None:
             proposed_payload = checkpoint.payload
         elif checkpoint.payload_patch is not None:
@@ -1324,6 +2233,46 @@ class WorklogService:
         else:
             proposed_payload = current_payload
         payload = handler.validate(proposed_payload, status)
+        reopening = False
+        if existing is not None:
+            reopening = handler.validate_transition(str(existing["type_status"]), status)
+        if reopening:
+            if not checkpoint.reopen_reason:
+                raise ValidationError("Reopening requires reopen_reason")
+            material_fields = (
+                ("objective", "scope_included", "scope_excluded")
+                if record_type == "work-item"
+                else ("question", "scope_included", "scope_excluded")
+            )
+            changed_scope = [
+                field
+                for field in material_fields
+                if current_payload.get(field) != payload.get(field)
+            ]
+            if changed_scope:
+                raise ConflictError(
+                    "Reopening is allowed only when material scope is unchanged",
+                    code="reopen_scope_changed",
+                    details={"changed_fields": changed_scope},
+                    next_actions=["Create a related follow-up record for the changed scope."],
+                )
+            if confirmation_provider is None:
+                raise AuthorityError(
+                    "Reopening requires interactive human confirmation",
+                    code="interactive_confirmation_required",
+                )
+            require_confirmation(
+                confirmation_provider,
+                ActionPreview(
+                    action="reopen record",
+                    subject=str(record_id),
+                    consequences=(
+                        f"Status changes from {existing['type_status']} to {status}.",
+                        "A new revision and journal entry are created.",
+                    ),
+                    reason=checkpoint.reopen_reason,
+                ),
+            )
         payload_json = canonical_json(payload)
         current_payload_json = canonical_json(current_payload)
 
@@ -1608,6 +2557,8 @@ class WorklogService:
                 "record": self._compact_record(self._repository.get_record(record_id)),
                 "revision_id": revision_id,
                 "change_id": change_id,
+                "revision": self._repository.current_revision_number(record_id),
+                "idempotency_replayed": False,
                 "inserted": {
                     "events": inserted_events,
                     "links": inserted_links,
@@ -1630,7 +2581,12 @@ class WorklogService:
                 response_parent["id"] if response_parent else None
             )
             if idempotency_key:
-                self._repository.save_idempotent_response(idempotency_key, response, now)
+                self._repository.save_idempotent_response(
+                    idempotency_key,
+                    response,
+                    now,
+                    request_fingerprint,
+                )
         return response
 
     @staticmethod
@@ -1712,9 +2668,6 @@ class WorklogService:
                 parent = self._repository.get_parent(record["id"])
                 if not parent or parent["id"] != request.parent_record_id:
                     raise ConflictError("Explicit record is not contained by parent_record_id")
-            if request.session_id:
-                with self._repository.transaction():
-                    self._repository.bind_session(request.session_id, record["record_type"], record["id"], utc_now())
             return {"result": "resume", "reason": "explicit_record", "record": self._compact_record(record)}
 
         candidates: dict[str, dict[str, Any]] = {}
@@ -1772,9 +2725,6 @@ class WorklogService:
         records = [self._compact_record(record) for record in candidates.values()]
         if len(records) == 1 and reason != "text_match" and not parent_scope_miss:
             record = records[0]
-            if request.session_id:
-                with self._repository.transaction():
-                    self._repository.bind_session(request.session_id, record["record_type"], record["id"], utc_now())
             return {"result": "resume", "reason": reason, "record": record}
         if records:
             resolved_reason = "global_match_outside_parent" if parent_scope_miss else reason
@@ -2103,7 +3053,7 @@ class WorklogService:
             "next_offset": request.offset + len(results) if has_more else None,
             "results": results,
         }
-        return self._apply_budget(response, request.max_chars, collection_key="results")
+        return response
 
     def get(
         self,
@@ -2399,12 +3349,16 @@ class WorklogService:
             "nodes": nodes,
         }
 
-    def list_pending(self, *, limit: int = 100, offset: int = 0) -> dict[str, Any]:
+    def list_pending(
+        self, *, status: str = "pending", limit: int = 100, offset: int = 0
+    ) -> dict[str, Any]:
         if limit < 1 or limit > 100:
             raise ValidationError("Pending limit must be between 1 and 100")
         if offset < 0:
             raise ValidationError("Pending offset must be non-negative")
-        rows = self._repository.list_pending(limit=limit + 1, offset=offset)
+        rows = self._repository.list_pending(
+            status=status, limit=limit + 1, offset=offset
+        )
         has_more = len(rows) > limit
         captures = []
         for capture in rows[:limit]:
@@ -2413,6 +3367,8 @@ class WorklogService:
             captures.append(
                 {
                     "pending_id": capture["pending_id"],
+                    "revision": capture["revision"],
+                    "status": capture["status"],
                     "session_id": capture["session_id"],
                     "proposed_record_type": capture["proposed_record_type"],
                     "reason": capture["reason"],
@@ -2450,10 +3406,12 @@ class WorklogService:
         raw.pop("pending_reason", None)
         raw.pop("candidates", None)
         if resolution.record_id:
+            raw["action"] = "update"
             raw["record_id"] = resolution.record_id
             raw.pop("record_type", None)
             raw.pop("title", None)
         else:
+            raw["action"] = "create"
             raw.pop("record_id", None)
             raw["record_type"] = resolution.record_type
             raw["title"] = resolution.title
@@ -2467,6 +3425,221 @@ class WorklogService:
         with self._repository.transaction():
             self._repository.resolve_pending(pending_id, "resolved", utc_now())
         return {"result": "resolved", "pending_id": pending_id, "checkpoint": response}
+
+    def attach_pending(
+        self,
+        pending_id: str,
+        request: PendingAttachInput,
+        *,
+        idempotency_key: str,
+        agent: str | None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        intent = {
+            "operation": "pending-capture.attach",
+            "pending_id": pending_id,
+            "request": request.model_dump(mode="json", exclude_none=True),
+        }
+        fingerprint = hashlib.sha256(canonical_json(intent).encode("utf-8")).hexdigest()
+        replay = self._repository.get_idempotent_response(idempotency_key, fingerprint)
+        if replay is not None:
+            return {**replay, "idempotency_replayed": True}
+        capture = self._repository.get_pending(pending_id)
+        if not capture:
+            raise NotFoundError(f"Pending capture not found: {pending_id}")
+        if capture["status"] != "pending":
+            return self._terminal_pending_replay(capture, fingerprint)
+        if int(capture["revision"]) != request.expected_pending_revision:
+            raise ConflictError("Pending capture revision is stale", code="stale_revision")
+        raw = json.loads(capture["checkpoint_json"])
+        raw.update(
+            {
+                "action": "update",
+                "pending": False,
+                "record_id": request.record_id,
+                "expected_revision": request.expected_record_revision,
+            }
+        )
+        raw.pop("pending_reason", None)
+        raw.pop("candidates", None)
+        raw.pop("record_type", None)
+        raw.pop("title", None)
+        if request.project_memberships is not None:
+            raw["project_memberships"] = [
+                item.model_dump(mode="json") for item in request.project_memberships
+            ]
+        if request.workstream_memberships is not None:
+            raw["workstream_memberships"] = [
+                item.model_dump(mode="json") for item in request.workstream_memberships
+            ]
+        checkpoint = CheckpointInput.model_validate(raw)
+        now = utc_now()
+        with self._repository.transaction():
+            response = self.checkpoint(
+                checkpoint,
+                idempotency_key=None,
+                agent=agent,
+                session_id=session_id or capture["session_id"],
+            )
+            result = {
+                "result": "attached",
+                "pending_id": pending_id,
+                "record_id": request.record_id,
+                "checkpoint": response,
+                "idempotency_replayed": False,
+            }
+            self._repository.resolve_pending(
+                pending_id,
+                "attached",
+                now,
+                actor=agent,
+                record_id=request.record_id,
+                resolution_fingerprint=fingerprint,
+                resolution_response=result,
+            )
+            self._repository.save_idempotent_response(
+                idempotency_key, result, now, fingerprint
+            )
+        return result
+
+    def create_record_from_pending(
+        self,
+        pending_id: str,
+        request: PendingCreateRecordInput,
+        *,
+        idempotency_key: str,
+        agent: str | None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        intent = {
+            "operation": "pending-capture.create-record",
+            "pending_id": pending_id,
+            "request": request.model_dump(mode="json", exclude_none=True),
+        }
+        fingerprint = hashlib.sha256(canonical_json(intent).encode("utf-8")).hexdigest()
+        replay = self._repository.get_idempotent_response(idempotency_key, fingerprint)
+        if replay is not None:
+            return {**replay, "idempotency_replayed": True}
+        capture = self._repository.get_pending(pending_id)
+        if not capture:
+            raise NotFoundError(f"Pending capture not found: {pending_id}")
+        if capture["status"] != "pending":
+            return self._terminal_pending_replay(capture, fingerprint)
+        if int(capture["revision"]) != request.expected_pending_revision:
+            raise ConflictError("Pending capture revision is stale", code="stale_revision")
+        now = utc_now()
+        with self._repository.transaction():
+            response = self.checkpoint(
+                request.checkpoint,
+                idempotency_key=None,
+                agent=agent,
+                session_id=session_id or capture["session_id"],
+            )
+            result = {
+                "result": "record_created",
+                "pending_id": pending_id,
+                "record_id": response["record"]["id"],
+                "checkpoint": response,
+                "idempotency_replayed": False,
+            }
+            self._repository.resolve_pending(
+                pending_id,
+                "record_created",
+                now,
+                actor=agent,
+                record_id=str(response["record"]["id"]),
+                resolution_fingerprint=fingerprint,
+                resolution_response=result,
+            )
+            self._repository.save_idempotent_response(
+                idempotency_key, result, now, fingerprint
+            )
+        return result
+
+    def discard_pending_capture(
+        self,
+        pending_id: str,
+        request: PendingDiscardInput,
+        *,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        intent = {
+            "operation": "pending-capture.discard",
+            "pending_id": pending_id,
+            "request": request.model_dump(mode="json"),
+        }
+        fingerprint = hashlib.sha256(canonical_json(intent).encode("utf-8")).hexdigest()
+        replay = self._repository.get_idempotent_response(idempotency_key, fingerprint)
+        if replay is not None:
+            return {**replay, "idempotency_replayed": True}
+        capture = self._repository.get_pending(pending_id)
+        if not capture:
+            raise NotFoundError(f"Pending capture not found: {pending_id}")
+        if capture["status"] != "pending":
+            return self._terminal_pending_replay(capture, fingerprint)
+        if int(capture["revision"]) != request.expected_pending_revision:
+            raise ConflictError("Pending capture revision is stale", code="stale_revision")
+        action_digest = self._require_human(
+            ActionPreview(
+                action="discard pending capture",
+                subject=pending_id,
+                consequences=("Preserves the capture as terminal discarded history.",),
+                reason=request.reason,
+            )
+        )
+        now = utc_now()
+        with self._repository.transaction():
+            change_id = new_id("CHG", now)
+            self._repository.insert_change(
+                {
+                    "change_id": change_id,
+                    "entity_type": "pending-capture",
+                    "entity_id": pending_id,
+                    "operation": "discarded",
+                    "occurred_at": now,
+                    "device_id": self._device_id,
+                    "payload_json": canonical_json({"reason": request.reason}),
+                    "actor": request.actor,
+                    "session_id": capture["session_id"],
+                    "reason": request.reason,
+                    "action_digest": action_digest,
+                }
+            )
+            result = {
+                "result": "discarded",
+                "pending_id": pending_id,
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            self._repository.resolve_pending(
+                pending_id,
+                "discarded",
+                now,
+                reason=request.reason,
+                actor=request.actor,
+                resolution_fingerprint=fingerprint,
+                resolution_response=result,
+            )
+            self._repository.save_idempotent_response(
+                idempotency_key, result, now, fingerprint
+            )
+        return result
+
+    @staticmethod
+    def _terminal_pending_replay(
+        capture: Mapping[str, Any],
+        fingerprint: str,
+    ) -> dict[str, Any]:
+        if (
+            capture.get("resolution_fingerprint") == fingerprint
+            and capture.get("resolution_response_json")
+        ):
+            response = json.loads(str(capture["resolution_response_json"]))
+            return {**response, "idempotency_replayed": True}
+        raise ConflictError(
+            f"Pending capture is already {capture['status']}",
+            code="terminal_pending_conflict",
+        )
 
     def discard_pending(self, pending_id: str) -> dict[str, Any]:
         capture = self._repository.get_pending(pending_id)
@@ -2509,18 +3682,50 @@ class WorklogService:
             "next_cursor": next_cursor,
             "changes": changes,
         }
-        return self._apply_budget(response, request.max_chars, collection_key="changes")
+        return response
+
+    def journal_watermark(self) -> dict[str, str] | None:
+        watermark = self._repository.journal_watermark()
+        if watermark is None:
+            return None
+        return {"occurred_at": watermark[0], "change_id": watermark[1]}
+
+    def journal_page(
+        self,
+        *,
+        after_time: str | None,
+        after_change_id: str | None,
+        before_time: str | None,
+        before_change_id: str | None,
+        entity_types: Sequence[str] = (),
+        entity_ids: Sequence[str] = (),
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        rows = self._repository.list_changes(
+            after_time=after_time,
+            after_change_id=after_change_id,
+            before_time=before_time,
+            before_change_id=before_change_id,
+            entity_types=entity_types,
+            entity_ids=entity_ids,
+            limit=limit,
+        )
+        for row in rows:
+            row["payload"] = json.loads(row.pop("payload_json"))
+        return rows
 
     def portfolio(self, request: PortfolioInput) -> dict[str, Any]:
         if request.project_id and not self._repository.get_project(request.project_id):
             raise NotFoundError(f"Project not found: {request.project_id}")
         if request.workstream_id and not self._repository.get_workstream(request.workstream_id):
             raise NotFoundError(f"Workstream not found: {request.workstream_id}")
-        data = self._repository.portfolio(
-            project_id=request.project_id,
-            workstream_id=request.workstream_id,
-            attention_limit=request.attention_limit,
-        )
+        with self._repository.read_snapshot():
+            data = self._repository.portfolio(
+                project_id=request.project_id,
+                workstream_id=request.workstream_id,
+                attention_limit=request.attention_limit,
+                attention_offset=request.attention_offset,
+            )
         return {
             "project_id": request.project_id,
             "workstream_id": request.workstream_id,
@@ -2528,6 +3733,8 @@ class WorklogService:
             "grouped_counts": data["groups"],
             "attention": [self._compact_record(row) for row in data["attention"]],
             "attention_limit": request.attention_limit,
+            "attention_offset": request.attention_offset,
+            "attention_has_more": data["attention_has_more"],
             "pending_count": data["pending_count"],
         }
 
@@ -2592,7 +3799,27 @@ class WorklogService:
                 lines.append(f"- **{event['occurred_at']} - {event['event_type']}**: {event['summary']}")
         return "\n".join(lines).rstrip() + "\n"
 
-    def _create_pending(self, checkpoint: CheckpointInput, *, session_id: str | None) -> dict[str, Any]:
+    def _create_pending(
+        self,
+        checkpoint: CheckpointInput,
+        *,
+        idempotency_key: str | None,
+        agent: str | None,
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        fingerprint = hashlib.sha256(
+            canonical_json(
+                {
+                    "checkpoint": checkpoint.model_dump(mode="json", exclude_none=True),
+                    "agent": agent,
+                    "session_id": session_id,
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+        if idempotency_key:
+            replay = self._repository.get_idempotent_response(idempotency_key, fingerprint)
+            if replay is not None:
+                return {**replay, "idempotency_replayed": True}
         now = utc_now()
         pending_id = new_id("PEND", now)
         with self._repository.transaction():
@@ -2607,9 +3834,126 @@ class WorklogService:
                     "status": "pending",
                     "created_at": now,
                     "resolved_at": None,
+                    "revision": 1,
+                    "disposition_reason": None,
+                    "disposition_actor": None,
                 }
             )
-        return {"result": "pending", "pending_id": pending_id, "reason": checkpoint.pending_reason}
+            change_id = new_id("CHG", now)
+            self._repository.insert_change(
+                {
+                    "change_id": change_id,
+                    "entity_type": "pending-capture",
+                    "entity_id": pending_id,
+                    "operation": "created",
+                    "occurred_at": now,
+                    "device_id": self._device_id,
+                    "payload_json": canonical_json(
+                        {"reason": checkpoint.pending_reason, "record_type": checkpoint.record_type}
+                    ),
+                    "actor": agent,
+                    "session_id": session_id,
+                    "reason": checkpoint.pending_reason,
+                    "action_digest": None,
+                }
+            )
+            response = {
+                "result": "pending",
+                "pending_id": pending_id,
+                "revision": 1,
+                "reason": checkpoint.pending_reason,
+                "change_id": change_id,
+                "idempotency_replayed": False,
+            }
+            if idempotency_key:
+                self._repository.save_idempotent_response(
+                    idempotency_key, response, now, fingerprint
+                )
+        return response
+
+    def _canonical_project(
+        self, project: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None]:
+        redirected_from = None
+        visited: set[str] = set()
+        while project["status"] == "merged":
+            project_id = str(project["id"])
+            successor_id = project["merged_into_project_id"]
+            if project_id in visited or not successor_id:
+                raise ConflictError(
+                    "Project merge chain is invalid",
+                    code="invalid_merge_chain",
+                    details={"project_id": project_id},
+                )
+            visited.add(project_id)
+            redirected_from = redirected_from or project_id
+            successor = self._repository.get_project(str(successor_id))
+            if not successor:
+                raise ConflictError(
+                    "Merged project successor is missing",
+                    code="invalid_merge_chain",
+                    details={"project_id": project_id},
+                )
+            project = successor
+        return project, redirected_from
+
+    def _canonical_workstream(
+        self, workstream: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None]:
+        redirected_from = None
+        visited: set[str] = set()
+        while workstream["status"] == "merged":
+            workstream_id = str(workstream["id"])
+            successor_id = workstream["merged_into_workstream_id"]
+            if workstream_id in visited or not successor_id:
+                raise ConflictError(
+                    "Workstream merge chain is invalid",
+                    code="invalid_merge_chain",
+                    details={"workstream_id": workstream_id},
+                )
+            visited.add(workstream_id)
+            redirected_from = redirected_from or workstream_id
+            successor = self._repository.get_workstream(str(successor_id))
+            if not successor:
+                raise ConflictError(
+                    "Merged workstream successor is missing",
+                    code="invalid_merge_chain",
+                    details={"workstream_id": workstream_id},
+                )
+            workstream = successor
+        return workstream, redirected_from
+
+    @staticmethod
+    def _intersect_selector_candidates(
+        entity_type: str,
+        selectors: Mapping[str, dict[str, dict[str, Any]]],
+    ) -> dict[str, dict[str, Any]]:
+        candidate_sets = [set(candidates) for candidates in selectors.values()]
+        if not candidate_sets:
+            return {}
+        union = set().union(*candidate_sets)
+        if not union:
+            return {}
+        intersection = set.intersection(*candidate_sets)
+        if not intersection:
+            raise ConflictError(
+                f"{entity_type.title()} selectors identify different entities",
+                code="selector_conflict",
+                details={
+                    "selectors": {
+                        selector: sorted(candidates)
+                        for selector, candidates in selectors.items()
+                    }
+                },
+            )
+        return {
+            candidate_id: next(
+                candidates[candidate_id]
+                for candidates in selectors.values()
+                if candidate_id in candidates
+            )
+            for candidate_id in sorted(intersection)
+        }
 
     def _require_record(self, record_id: str) -> dict[str, Any]:
         record = self._repository.get_record(record_id)
@@ -2630,6 +3974,7 @@ class WorklogService:
             "archived_at": project["archived_at"],
             "updated_at": project["updated_at"],
             "merged_into_project_id": project["merged_into_project_id"],
+            "revision": project["revision"],
         }
 
     @staticmethod
@@ -2645,6 +3990,7 @@ class WorklogService:
             "created_at": workstream["created_at"],
             "updated_at": workstream["updated_at"],
             "merged_into_workstream_id": workstream["merged_into_workstream_id"],
+            "revision": workstream["revision"],
         }
 
     def _project_detail(self, project_id: str) -> dict[str, Any]:

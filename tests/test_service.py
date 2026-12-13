@@ -9,10 +9,17 @@ from pathlib import Path
 
 from agent_worklog.database import connect
 from agent_worklog.errors import ConflictError, ValidationError
-from agent_worklog.models import CheckpointInput, PendingResolutionInput, QueryInput, ResolveInput
+from agent_worklog.models import (
+    CheckpointInput,
+    PendingCreateRecordInput,
+    PendingResolutionInput,
+    QueryInput,
+    ResolveInput,
+)
 from agent_worklog.paths import resolve_paths
 from agent_worklog.repository import SQLiteRepository
 from agent_worklog.service import WorklogService
+from tests.helpers import ConfirmingProvider
 
 
 class WorklogServiceTest(unittest.TestCase):
@@ -21,13 +28,20 @@ class WorklogServiceTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.database = self.root / "worklog.sqlite3"
         self.connection = connect(self.database)
-        self.service = WorklogService(SQLiteRepository(self.connection), device_id="device-test")
+        self.service = WorklogService(
+            SQLiteRepository(self.connection),
+            device_id="device-test",
+            confirmation_provider=ConfirmingProvider(),
+        )
 
     def tearDown(self) -> None:
         self.connection.close()
         self.temporary.cleanup()
 
     def checkpoint(self, raw: dict, *, key: str | None = None, session: str | None = "session-1") -> dict:
+        raw = dict(raw)
+        if raw.get("record_id") and "expected_revision" not in raw:
+            raw["expected_revision"] = self.service.current_record_revision(raw["record_id"])
         return self.service.checkpoint(
             CheckpointInput.model_validate(raw),
             idempotency_key=key,
@@ -97,7 +111,10 @@ class WorklogServiceTest(unittest.TestCase):
         }
         first = self.checkpoint(raw, key="checkpoint-123")
         second = self.checkpoint(raw, key="checkpoint-123")
-        self.assertEqual(first, second)
+        self.assertFalse(first["idempotency_replayed"])
+        self.assertTrue(second["idempotency_replayed"])
+        self.assertEqual(first["record"], second["record"])
+        self.assertEqual(first["change_id"], second["change_id"])
         self.assertEqual(1, self.service.doctor()["counts"]["records"])
 
     def test_fts_query_and_time_bounded_query(self) -> None:
@@ -168,6 +185,121 @@ class WorklogServiceTest(unittest.TestCase):
             }
         )
         self.assertEqual("discarded", self.service.discard_pending(other["pending_id"])["result"])
+
+    def test_terminal_pending_capture_replays_only_the_identical_resolution(self) -> None:
+        pending = self.checkpoint(
+            {
+                "action": "pending",
+                "record_type": "investigation",
+                "payload": {"question": "Which record owns this finding?"},
+                "pending_reason": "No unambiguous existing record",
+            }
+        )
+        request = PendingCreateRecordInput(
+            expected_pending_revision=1,
+            checkpoint=CheckpointInput(
+                action="create",
+                record_type="investigation",
+                title="Resolve finding ownership",
+                payload={"question": "Which record owns this finding?"},
+            ),
+        )
+        created = self.service.create_record_from_pending(
+            pending["pending_id"],
+            request,
+            idempotency_key="pending-create-first",
+            agent="test-agent",
+        )
+        replay = self.service.create_record_from_pending(
+            pending["pending_id"],
+            request,
+            idempotency_key="pending-create-retry",
+            agent="test-agent",
+        )
+        self.assertEqual(created["record_id"], replay["record_id"])
+        self.assertTrue(replay["idempotency_replayed"])
+
+        changed = request.model_copy(
+            update={
+                "checkpoint": request.checkpoint.model_copy(
+                    update={"title": "Different ownership investigation"}
+                )
+            }
+        )
+        with self.assertRaises(ConflictError) as conflict:
+            self.service.create_record_from_pending(
+                pending["pending_id"],
+                changed,
+                idempotency_key="pending-create-conflict",
+                agent="test-agent",
+            )
+        self.assertEqual("terminal_pending_conflict", conflict.exception.machine_code)
+
+    def test_closed_work_item_reopens_only_with_unchanged_material_scope(self) -> None:
+        created = self.create_work_item(
+            payload={
+                "objective": "Recover failed requests",
+                "scope_included": "Proxy retry behaviour",
+                "scope_excluded": "Client-side retries",
+            }
+        )
+        record_id = created["record"]["id"]
+        completed = self.checkpoint(
+            {
+                "record_id": record_id,
+                "status": "completed",
+                "payload_patch": {"result": "Proxy retries are bounded"},
+            }
+        )
+        reopened = self.checkpoint(
+            {
+                "record_id": record_id,
+                "expected_revision": completed["revision"],
+                "status": "active",
+                "reopen_reason": "A production regression needs the same scope revisited",
+            }
+        )
+        self.assertEqual("active", reopened["record"]["type_status"])
+        self.assertEqual(3, reopened["revision"])
+
+        closed_again = self.checkpoint(
+            {
+                "record_id": record_id,
+                "status": "completed",
+                "payload_patch": {"result": "Regression confirmed"},
+            }
+        )
+        with self.assertRaises(ConflictError) as conflict:
+            self.checkpoint(
+                {
+                    "record_id": record_id,
+                    "expected_revision": closed_again["revision"],
+                    "status": "active",
+                    "payload_patch": {"scope_included": "Proxy and client retries"},
+                    "reopen_reason": "Expand the investigation",
+                }
+            )
+        self.assertEqual("reopen_scope_changed", conflict.exception.machine_code)
+
+    def test_large_checkpoint_is_not_silently_truncated(self) -> None:
+        event_count = 250
+        result = self.checkpoint(
+            {
+                "record_type": "investigation",
+                "title": "Exercise a large atomic checkpoint",
+                "payload": {"question": "Are all supplied events persisted?"},
+                "events": [
+                    {"type": "observation", "summary": f"Observation {index}"}
+                    for index in range(event_count)
+                ],
+            }
+        )
+        self.assertEqual(event_count, result["inserted"]["events"])
+        record_id = result["record"]["id"]
+        persisted = self.connection.execute(
+            "SELECT COUNT(*) FROM record_events WHERE record_id = ?", (record_id,)
+        ).fetchone()[0]
+        self.assertEqual(event_count, persisted)
 
     def test_links_relationships_backup_and_change_export(self) -> None:
         first = self.create_work_item(

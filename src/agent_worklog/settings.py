@@ -21,6 +21,12 @@ DEFAULT_TREE_NODE_LIMIT = 25
 MAX_CONFIGURABLE_DEPTH = 64
 MAX_CONFIGURABLE_TREE_NODES = 1000
 
+SETTING_ENV_VARS = {
+    "default_timezone": "AGENT_WORKLOG_DEFAULT_TIMEZONE",
+    "default_tree_depth": "AGENT_WORKLOG_DEFAULT_TREE_DEPTH",
+    "max_tree_nodes": "AGENT_WORKLOG_MAX_TREE_NODES",
+}
+
 
 class ClientSettings(BaseModel):
     """Preferences local to a user-facing client rather than the shared database."""
@@ -49,6 +55,28 @@ def load_client_settings(path: Path) -> ClientSettings:
         return ClientSettings.model_validate(value)
     except (OSError, ValueError) as exc:
         raise ValidationError(f"Invalid client settings file {path}: {exc}") from exc
+
+
+def effective_client_settings(path: Path) -> tuple[ClientSettings, dict[str, str]]:
+    """Apply environment overrides and report each effective setting's source."""
+
+    file_exists = path.is_file()
+    base = load_client_settings(path)
+    values = base.model_dump(mode="python")
+    provenance = {
+        key: "config_file" if file_exists else "built_in"
+        for key in ClientSettings.model_fields
+    }
+    for key, environment_name in SETTING_ENV_VARS.items():
+        raw = os.environ.get(environment_name)
+        if raw is None:
+            continue
+        values[key] = int(raw) if key in {"default_tree_depth", "max_tree_nodes"} else raw
+        provenance[key] = "environment"
+    try:
+        return ClientSettings.model_validate(values), provenance
+    except ValueError as exc:
+        raise ValidationError(f"Invalid effective client settings: {exc}") from exc
 
 
 def save_client_settings(path: Path, settings: ClientSettings) -> None:
